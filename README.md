@@ -27,7 +27,9 @@
 
 ## 反馈和参与
 
-请通过 GitHub Issue 提交车机型号、安卓版本、APK 版本、复现步骤和脱敏结果。软件下载、问题反馈无需付款或加群。实测群或自愿支持入口如有，会在本页更新。
+请通过 GitHub Issue 提交车机型号、安卓版本、APK 版本、复现步骤和脱敏结果。软件下载、问题反馈无需付款或加群。
+
+如果愿意支持维护，可以从 [CNB 维护者主页](https://cnb.cool/u/cnb.dcYMeVyugLA) 了解支持方式。赞赏完全自愿，不是购买软件或服务，也不承诺优先回复、适配车型或修复问题。
 
 直接上游是 [LinkeZhang/OpenHC 的 Android 4.x 分支](https://github.com/LinkeZhang/OpenHC/tree/android4-support)，原始项目为 [GGBondLab/OpenHC](https://github.com/GGBondLab/OpenHC)。感谢 DiPlay、237337942-netizen 和相关贡献者；详见 [致谢及来源](ACKNOWLEDGEMENTS.md)。
 
