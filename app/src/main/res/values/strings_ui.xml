@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 首页：一张「连接手机」卡片（两种连法 + 开始连接），页脚是当前模式和版本 -->
+    <string name="home_connect_start">开始连接</string>
+    <!-- 「开始连接」左边的一键回连：不弹选手机，直接拨上次连成功的那台（和设置页「让车机连这台手机」同一套动作） -->
+    <string name="home_quick_connect">快速连接</string>
+    <!-- 读不到手机蓝牙名时，界面上用打码的地址代替（车主能对上是哪台，又不把完整地址摆在屏幕上） -->
+    <string name="phone_label_unknown">蓝牙地址 %1$s</string>
+    <string name="home_connect_or_cable">也可以直接插数据线，插上就走有线。</string>
+    <string name="home_scan_title_hotspot">扫码连接（热点）</string>
+    <string name="home_scan_text">点「开始连接」，用华为手机扫屏幕上的二维码</string>
+    <string name="home_way_cable_title">插线连接</string>
+    <string name="home_way_cable_text">数据线插到车机的 USB 口就连，优先走有线</string>
+    <string name="home_way_cable_text_only">用数据线把华为手机插到车机的 USB 口，插上就会连接</string>
+    <string name="home_banner_open_settings">去设置</string>
+    <!-- 扫码卡片右上角的切换：点一下在「车机开热点」和「5 GHz 直连」之间换，卡片标题跟着变；
+         卡片里的说明两种模式共用一条（免得切换后卡片高度变），模式相关的提示放在卡片下方 -->
+    <string name="home_scan_title_direct">扫码连接（直连）</string>
+    <string name="home_scan_switch_to_direct">切换到 WiFi 直连</string>
+    <string name="home_scan_switch_to_hotspot">切换回车机开热点</string>
+    <string name="home_scan_hotspot_note">鸿蒙 2.0 的手机（HiCar 13 / 14）只能用直连模式，连不上就点右上角切过去。</string>
+    <string name="home_scan_direct_note">鸿蒙 2.0 的手机用这个模式；鸿蒙 NEXT / 4.x 的手机两种都能用，连不上就切回热点。</string>
+    <string name="home_pin_description">连接码 %1$s</string>
+    <string name="home_mode">当前模式：%1$s</string>
+    <string name="home_mode_wired_only">只用数据线</string>
+
+    <!-- 设置页：分组名与分段选择里的短选项 -->
+    <string name="settings_group_picture">画面</string>
+    <string name="settings_group_connection">连接方式</string>
+    <string name="settings_group_audio_debug">声音调试</string>
+    <string name="settings_choice_auto">自动</string>
+    <string name="settings_audio_codec_pcm_short">PCM</string>
+    <string name="settings_audio_codec_aac_short">AAC</string>
+    <string name="settings_audio_transport_tcp_short">TCP</string>
+    <string name="settings_audio_transport_udp_short">UDP</string>
+    <string name="settings_mic_profile_pcm_short">声明 PCM</string>
+    <string name="settings_mic_profile_none_short">不声明</string>
+    <string name="settings_clarity_standard_short">标准</string>
+    <string name="settings_clarity_high_short">高</string>
+    <string name="settings_clarity_highest_short">最高</string>
+    <string name="settings_group_diagnostic">诊断</string>
+    <string name="settings_log_open">查看连接日志</string>
+    <string name="settings_log_summary">查看连接、断开和认证记录，排查连不上或没声音的问题。</string>
+    <string name="settings_log_export">导出日志</string>
+    <string name="settings_log_export_summary">将诊断日志复制到上面选定的位置。</string>
+    <string name="settings_log_save_as">另存到指定目录</string>
+    <string name="settings_log_save_as_summary">这一次另选保存位置；可选已挂载且可写的 U 盘或内部存储。</string>
+    <string name="settings_log_save_as_unavailable">没有找到可写的存储位置。插入 U 盘并等待车机识别后重试。</string>
+    <string name="settings_log_volume_internal">内部存储</string>
+    <string name="settings_log_volume_sdcard">外置 SD 卡</string>
+    <string name="settings_log_volume_usb">U 盘</string>
+    <string name="settings_log_clear">清空日志</string>
+    <string name="settings_log_clear_summary">日志自动保留最近的记录。想从头记录时，可以手动清空。</string>
+    <string name="settings_log_clear_failed">未能完全清空日志：%1$s</string>
+    <string name="settings_log_clear_empty">日志本来就是空的</string>
+    <string name="settings_log_path">日志位置：%1$s</string>
+    <string name="settings_log_source_unavailable">应用日志目录不可用</string>
+    <string name="settings_log_recent_only">这里只显示最近的记录，导出可保存全部可用记录。</string>
+    <string name="log_title">连接日志</string>
+    <string name="log_hint">下面是应用自己记的连接过程（不记画面和密钥）。可以用「分享」直接发出去，或「导出到文件夹」存到车机上。</string>
+    <string name="log_refresh">刷新</string>
+    <string name="log_clear">清空</string>
+    <string name="log_cleared">日志已清空</string>
+    <string name="log_copy">复制</string>
+    <string name="log_copied">已复制到剪贴板</string>
+    <string name="log_export">导出到文件夹</string>
+    <string name="log_export_done">已导出到 %1$s</string>
+    <string name="log_export_cancelled">没有选保存位置，日志没导出</string>
+    <string name="log_export_empty">日志还是空的，没有可导出的内容</string>
+    <string name="log_export_failed">导出失败：%1$s</string>
+    <string name="log_source_failed">应用日志不完整或不可用：%1$s</string>
+    <string name="log_export_write_failed">无法写入所选存储：%1$s。导出不会清空应用内日志。</string>
+    <string name="log_export_fallback">所选存储无法写入，已改存到 %1$s</string>
+    <string name="home_usb_title">USB 有线连接</string>
+    <string name="home_usb_hint">用支持数据传输的 USB 线连接手机与车机。</string>
+    <string name="home_usb_start">开始等插线</string>
+    <string name="settings_log_location">日志存储位置</string>
+    <string name="settings_log_pick_location">选择位置</string>
+    <string name="settings_log_volume_removable">可移动存储</string>
+    <string name="settings_log_volume_missing">没有找到此可写存储。请确认 U 盘已被车机识别、允许写入，然后重新选择。</string>
+    <string name="settings_log_usb_help">未看到 U 盘？</string>
+    <string name="settings_log_system_picker">系统文件选择器</string>
+</resources>

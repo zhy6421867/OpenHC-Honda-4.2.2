@@ -1,0 +1,25 @@
+name: 车型实测
+description: 提交停车状态下的兼容性测试结果
+title: "[实测] "
+body:
+  - type: input
+    id: vehicle
+    attributes:
+      label: 车型和环境
+      description: 车型/年份，车机型号、固件及 Android/API。连接测试另填手机型号和系统。
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: APK 文件名或版本号
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: 分项测试结果
+      description: 逐项写成功、失败或未测。安装预览只填安装、启动及界面。
+      placeholder: "安装、启动；首次配对；拔插免码；重启免码；音频；触控；诊断日志导出。请先去掉任何个人信息和凭据。"
+    validations:
+      required: true

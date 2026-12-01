@@ -1,0 +1,42 @@
+name: 故障反馈
+description: 报告安装、启动、有线连接或投屏问题
+title: "[故障] "
+body:
+  - type: markdown
+    attributes:
+      value: 公开安装预览没有连接身份，不能连手机。请勿粘贴 VIN、设备序列号、蓝牙地址、PIN、密钥、配对记录或未脱敏日志。
+  - type: input
+    id: environment
+    attributes:
+      label: 设备环境
+      description: 车型/年份，车机型号、固件和 Android/API，手机型号和系统版本。安装问题可省略手机型号。
+    validations:
+      required: true
+  - type: input
+    id: apk
+    attributes:
+      label: APK 文件名或版本号
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 在哪一步失败？
+      options:
+        - 安装或启动
+        - USB 授权或建链
+        - 首次 PIN 配对
+        - 拔插后免码连接
+        - 重启车机后免码连接
+        - 出画、声音或触控
+        - 日志查看或导出
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤和结果
+      description: 写下预期、实际结果和复现次数。可附脱敏后的相关日志片段。
+    validations:
+      required: true
