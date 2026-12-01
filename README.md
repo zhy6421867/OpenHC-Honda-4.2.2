@@ -29,8 +29,12 @@
 
 请通过 GitHub Issue 提交车机型号、安卓版本、APK 版本、复现步骤和脱敏结果。软件下载、问题反馈无需付款或加群。
 
-如果愿意支持维护，可以从 [CNB 维护者主页](https://cnb.cool/u/cnb.dcYMeVyugLA) 了解支持方式。赞赏完全自愿，不是购买软件或服务，也不承诺优先回复、适配车型或修复问题。
-
 直接上游是 [LinkeZhang/OpenHC 的 Android 4.x 分支](https://github.com/LinkeZhang/OpenHC/tree/android4-support)，原始项目为 [GGBondLab/OpenHC](https://github.com/GGBondLab/OpenHC)。感谢 DiPlay、237337942-netizen 和相关贡献者；详见 [致谢及来源](ACKNOWLEDGEMENTS.md)。
 
 代码沿用 [GPL-3.0-only](LICENSE)，第三方材料的许可见 [第三方声明](docs/THIRD_PARTY_NOTICES.md)。`docs/ARCHITECTURE.md` 是上游架构说明，其中无线章节不代表本分支仍提供无线功能。HiCar 是华为技术有限公司的商标；本项目与华为及车企无隶属关系，未获其认证或背书。
+
+## 自愿赞赏
+
+如果愿意支持项目维护，可以用微信扫描下方的赞赏码，也可以访问 [CNB 维护者主页](https://cnb.cool/u/cnb.dcYMeVyugLA)。赞赏完全自愿，下载和问题反馈均免费；赞赏不代表购买软件、技术支持或车型适配服务。
+
+<a href="docs/wechat-appreciation.png"><img src="docs/wechat-appreciation.png" alt="medicine 的微信赞赏码（点击查看原图）" width="360"></a>
