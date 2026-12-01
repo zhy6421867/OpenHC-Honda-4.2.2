@@ -23,5 +23,9 @@ jobs:
         run: >-
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           --install "platforms;android-36" "build-tools;35.0.0" "ndk;23.2.8568313"
-      - name: 检查并构建调试包
-        run: ./gradlew --console=plain check assembleDebug
+      - name: 运行有线分支的单元测试与旧 Android API 检查
+        run: >-
+          ./gradlew --console=plain :app:testDebugUnitTest :platform:testDebugUnitTest
+          :core:auth:test :core:session:test :core:session:animalsnifferMain
+      - name: 构建无连接身份的安装预览
+        run: ./gradlew --console=plain -Popenhc.installPreview=true :app:assembleRelease
