@@ -35,6 +35,6 @@
 
 ## 自愿赞赏
 
-如果愿意支持项目维护，可以用微信扫描下方的赞赏码，也可以访问 [CNB 维护者主页](https://cnb.cool/u/cnb.dcYMeVyugLA)。赞赏完全自愿，下载和问题反馈均免费；赞赏不代表购买软件、技术支持或车型适配服务。
+如果愿意支持项目维护，请维护者喝咖啡，可以用微信扫描下方的赞赏码，也可以访问 [CNB 维护者主页](https://cnb.cool/u/cnb.dcYMeVyugLA)。赞赏完全自愿，下载和问题反馈均免费；赞赏不代表购买软件、技术支持或车型适配服务。
 
 <a href="docs/wechat-appreciation.png"><img src="docs/wechat-appreciation.png" alt="medicine 的微信赞赏码（点击查看原图）" width="360"></a>
