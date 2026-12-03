@@ -164,13 +164,6 @@ internal class FrameCache(
         return countFrames(firstSeq, deliveredEnd)
     }
 
-    /** 新解码器接手：包括没有 Surface 时收到的帧，整段都作为重放，只展示最后一帧。 */
-    fun rewindForNewSurface(nowMs: Long): Int {
-        if (!active || !historyComplete || lastFrameBefore(endSeq) == NONE) return 0
-        deliveredEnd = endSeq
-        return rewind(nowMs)
-    }
-
     /** 作废全部条目，停止缓存（解码器释放、要等关键帧时）。返回其中从没送过的帧数（算丢帧）。 */
     fun clear(): Int {
         val lost = undeliveredFrames()
