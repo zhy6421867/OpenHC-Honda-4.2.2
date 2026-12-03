@@ -57,6 +57,37 @@ class FrameCacheTest {
     }
 
     @Test
+    fun newSurfaceReplaysConfigKeyAndUnsubmittedFramesBeforeReturningToLiveVideo() {
+        val cache = FrameCache(maxBytes = 1024, maxFrames = 16)
+        cache.startChain()
+        val config = cache.add(frame(1), config = true)
+        val key = cache.add(frame(2))
+        cache.feedAll()
+        val offscreen = cache.add(frame(3), nowMs = 250)
+        assertEquals(2, cache.rewindForNewSurface(nowMs = 1000))
+        val live = cache.add(frame(4), nowMs = 1010)
+        assertEquals(offscreen, cache.replayLastSeq)
+        assertTrue(cache.isReplay(key))
+        assertTrue(cache.isReplay(offscreen))
+        assertFalse(cache.isReplay(live))
+        assertEquals(listOf(config, key, offscreen, live), cache.feedAll(nowMs = 1050))
+        assertContentEquals(frame(3), cache.bytes(offscreen))
+    }
+
+    @Test
+    fun newSurfaceCannotReplayAConfigOnlyOrTruncatedChain() {
+        val cache = FrameCache(maxBytes = 1024, maxFrames = 2)
+        cache.startChain()
+        cache.add(frame(1), config = true)
+        assertEquals(0, cache.rewindForNewSurface(nowMs = 100))
+        cache.add(frame(2))
+        cache.feedAll()
+        val data = frame(3)
+        assertEquals(FrameCache.APPENDED_HISTORY_DROPPED, cache.append(data, 0, data.size, false, 200))
+        assertEquals(0, cache.rewindForNewSurface(nowMs = 201))
+    }
+
+    @Test
     fun inputWaitRestartsWhenTheDecoderTakesOne() {
         val cache = FrameCache(maxBytes = 1024, maxFrames = 16)
         cache.startChain()

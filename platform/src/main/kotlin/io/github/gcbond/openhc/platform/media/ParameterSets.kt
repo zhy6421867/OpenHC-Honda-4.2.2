@@ -10,6 +10,9 @@ import java.util.TreeMap
 internal class ParameterSets {
     var sps: H264Sps? = null
         private set
+    /** 只在实际内容变化时递增，避免用新的配置重放旧关键帧。 */
+    var revision: Long = 0
+        private set
     private var spsNal: ByteArray? = null
     private val ppsById = TreeMap<Int, ByteArray>()
     private val reader = RbspReader()
@@ -28,6 +31,7 @@ internal class ParameterSets {
         val parsed = H264Sps.parse(data, start, end - start)
         spsNal = data.copyOfRange(start, end)
         sps = parsed
+        revision++
         return parsed
     }
 
@@ -40,6 +44,7 @@ internal class ParameterSets {
         val known = ppsById[id]
         if (known != null && regionEquals(data, start, end, known)) return
         ppsById[id] = data.copyOfRange(start, end)
+        revision++
     }
 
     /** 解码器配置里的 csd-0：带起始码的 SPS。 */
@@ -49,6 +54,7 @@ internal class ParameterSets {
     fun csd1(): ByteArray = withStartCodes(ppsById.values)
 
     fun clear() {
+        revision++
         sps = null
         spsNal = null
         ppsById.clear()
