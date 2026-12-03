@@ -133,7 +133,7 @@ class VideoDecoder @JvmOverloads constructor(
         val useStreamTimestamps: Boolean = false,
         /**
          * 没有视图 Surface 时（切后台等）继续解码到看不见的占位 Surface，回到前台时重放缓存、马上有画面；
-         * false 则释放解码器。Android 4.x 可以从一段短而完整的内存缓存恢复，缓存不可用时等关键帧。
+         * false 则释放解码器，回来后等关键帧。
          */
         val decodeWithoutSurface: Boolean = true,
         /** 是否加厂商私有的低延迟键（见 [VendorLowLatency]）。 */
@@ -243,9 +243,6 @@ class VideoDecoder @JvmOverloads constructor(
     private var sawBSlice = false
     private var lastPtsUs = 0L
     private val cache = FrameCache(options.cacheMaxBytes, options.cacheMaxFrames)
-    private val legacyRecovery = LegacySurfaceRecovery(cache)
-    private val useLegacySurfaceRecovery =
-        Build.VERSION.SDK_INT <= Build.VERSION_CODES.KITKAT && options.decodeWithoutSurface
 
     // 日志用：刚建好的解码器多久给出第一个输入缓冲、头几帧到达后等了多久才送进去。
     private var installedAtMs = 0L
@@ -396,30 +393,12 @@ class VideoDecoder @JvmOverloads constructor(
             if (closed) return
             val target = surface?.takeIf { it.isValid }
             if (target === viewSurface) return
-            val hadSurface = viewSurface != null
             viewSurface = target
             surfaceGeneration++
             surfaceTrace = if (target != null) SurfaceTrace(surfaceGeneration, now()) else null
             diagnostic("decoder_surface generation=$surfaceGeneration attached=${target != null} codec_ready=${codec != null}")
             // 排在下面的重放前面：重放出来的最后一帧按新 Surface 重新起拍。
             handler.post(pacerReset)
-            if (useLegacySurfaceRecovery && target == null && hadSurface) {
-                if (!legacyRecovery.suspended && (waitingForSync || retiringCodec != null)) clearLegacyChainLocked()
-                if (releaseCodecLocked() != null) diagnostic("decoder_released reason=SURFACE_LOST")
-                val nowMs = now()
-                legacyRecovery.suspend(nowMs)
-                val rejection = legacyRecovery.rejection(nowMs, params.revision)
-                if (rejection != null) clearLegacyChainLocked()
-                requireSyncLocked(null)
-                diagnostic("surface_recovery_suspend generation=$surfaceGeneration cache=${rejection ?: "ready"}")
-                return
-            }
-            if (target != null && legacyRecovery.suspended) {
-                val generation = surfaceGeneration
-                // 初始化硬解码器可能比较慢，不能堵住 SurfaceHolder 的界面线程。
-                handler.post { lock.withLock { recoverLegacySurfaceLocked(generation) } }
-                return
-            }
             val c = codec ?: return
             if (target != null) {
                 if (switchOutputLocked(c, target)) {
@@ -515,17 +494,14 @@ class VideoDecoder @JvmOverloads constructor(
 
     private fun feedLocked(data: ByteArray, offset: Int, length: Int, streamPtsUs: Long, afterGap: Boolean): Boolean {
         // 断档后的第一帧不是关键帧就等关键帧（不释放解码器）。放在最前面：这一帧哪怕被下面的提前返回挡掉，也已经开始等了。
-        if (afterGap) {
-            if (legacyRecovery.suspended) clearLegacyChainLocked() else legacyRecovery.invalidate()
-        }
         if (afterGap && !scan.isSyncPoint) requireSyncLocked(ResyncReason.STREAM_GAP)
-        if (scan.nalCount == 0) return dropBadFrameLocked()
+        if (scan.nalCount == 0) return drop(ResyncReason.BAD_STREAM)
         try {
             if (scan.spsStart >= 0) params.updateSps(data, scan.spsStart, scan.spsEnd)
             for (i in 0 until scan.ppsCount) params.updatePps(data, scan.ppsStart(i), scan.ppsEnd(i))
         } catch (e: MalformedMessageException) {
             Log.w(TAG, "参数集格式不对：${e.message}")
-            return dropBadFrameLocked()
+            return drop(ResyncReason.BAD_STREAM)
         }
         if (scan.hasBSlice && !sawBSlice) {
             sawBSlice = true
@@ -533,7 +509,6 @@ class VideoDecoder @JvmOverloads constructor(
         }
         // 只有 SEI、AUD 之类的帧不送进解码器。
         if (scan.sliceCount == 0 && !scan.isParameterSetsOnly) return false
-        if (legacyRecovery.suspended) return collectLegacyChainLocked(data, offset, length, streamPtsUs)
 
         val current = codec
         val known = codecSps
@@ -567,10 +542,7 @@ class VideoDecoder @JvmOverloads constructor(
                 Log.w(TAG, "关键帧之前没收到完整的 SPS/PPS，继续等")
                 return drop(null)
             }
-            if (surfaceTrace != null && waitingForSync) {
-                diagnostic("video_sync_ready generation=$surfaceGeneration source=live idr=${scan.hasIdr}")
-            }
-            if (!configureLocked(sps, "live")) return drop(null)
+            if (!configureLocked(sps)) return drop(null)
         }
         waitingForSync = false
 
@@ -602,77 +574,7 @@ class VideoDecoder @JvmOverloads constructor(
         // 解码器手里已经有这份参数集，所以记为已送，只在重放时先送它：flush 后有的解码器要重新给参数集，
         // 这一段中途换过参数集时也不会拿新的去解前面的帧。
         val config = params.csd0() + params.csd1()
-        val result = cache.append(config, 0, config.size, config = true, nowMs = nowMs, delivered = true)
-        if (useLegacySurfaceRecovery) {
-            if (scan.hasIdr && result == FrameCache.APPENDED) {
-                legacyRecovery.keyFrame(nowMs, params.revision)
-            } else {
-                legacyRecovery.invalidate()
-            }
-        }
-    }
-
-    private fun clearLegacyChainLocked() {
-        legacyRecovery.invalidate()
-        val lost = cache.clear()
-        if (lost > 0) stats.onDropped(lost)
-    }
-
-    private fun dropBadFrameLocked(): Boolean {
-        if (legacyRecovery.suspended) clearLegacyChainLocked() else legacyRecovery.invalidate()
-        return drop(ResyncReason.BAD_STREAM)
-    }
-
-    private fun collectLegacyChainLocked(data: ByteArray, offset: Int, length: Int, streamPtsUs: Long): Boolean {
-        val nowMs = now()
-        if (!legacyRecovery.expired(nowMs) && scan.hasIdr && params.isComplete) startChainLocked(nowMs)
-        if (legacyRecovery.rejection(nowMs, params.revision, length) != null) {
-            if (cache.active) clearLegacyChainLocked()
-            return false
-        }
-        if (cache.append(data, offset, length, scan.isParameterSetsOnly, nowMs, streamPtsUs) != FrameCache.APPENDED) {
-            clearLegacyChainLocked()
-            return false
-        }
-        return true
-    }
-
-    private fun recoverLegacySurfaceLocked(generation: Int) {
-        if (closed || !legacyRecovery.suspended || generation != surfaceGeneration || viewSurface?.isValid != true) return
-        val nowMs = now()
-        val rejection = legacyRecovery.rejection(nowMs, params.revision)
-        legacyRecovery.endSuspension()
-        if (rejection != null) {
-            clearLegacyChainLocked()
-            requireSyncLocked(ResyncReason.SURFACE_LOST)
-            diagnostic("surface_recovery_fallback generation=$generation reason=$rejection")
-            return
-        }
-        val sps = params.sps
-        val frames = cache.rewindForNewSurface(nowMs)
-        if (sps == null || frames == 0) {
-            clearLegacyChainLocked()
-            requireSyncLocked(ResyncReason.SURFACE_LOST)
-            diagnostic("surface_recovery_fallback generation=$generation reason=empty_chain")
-            return
-        }
-        diagnostic("video_sync_ready generation=$generation source=cache frames=$frames bytes=${cache.keptBytes}")
-        val started = try {
-            configureLocked(sps, "cache")
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "从缓存恢复解码器失败", e)
-            false
-        }
-        if (!started) {
-            teardownLocked(ResyncReason.DECODER_ERROR)
-            diagnostic("surface_recovery_fallback generation=$generation reason=decoder_start")
-            return
-        }
-        waitingForSync = false
-        replayStartedMs = nowMs
-        replayFrames = frames
-        diagnostic("surface_recovery_replay generation=$generation frames=$frames")
-        pumpLocked()
+        cache.append(config, 0, config.size, config = true, nowMs = nowMs, delivered = true)
     }
 
     private fun drop(reason: ResyncReason?): Boolean {
@@ -964,14 +866,11 @@ class VideoDecoder @JvmOverloads constructor(
 
     // ---------------------------------------------------------------- 解码器生命周期
 
-    private fun configureLocked(sps: H264Sps, source: String? = null): Boolean {
+    private fun configureLocked(sps: H264Sps): Boolean {
         val surface = outputSurfaceLocked(sps)
         if (surface == null) {
             requireSyncLocked(ResyncReason.SURFACE_LOST)
             return false
-        }
-        if (source != null && surfaceTrace != null) {
-            diagnostic("decoder_configure_begin generation=$surfaceGeneration source=$source")
         }
         val csd0 = params.csd0()
         val csd1 = params.csd1()
@@ -1146,7 +1045,6 @@ class VideoDecoder @JvmOverloads constructor(
 
     /** 释放当前解码器（没有就什么都不做），缓存作废，之后丢帧等关键帧；[reason] 为 null 时不通知。 */
     private fun teardownLocked(reason: ResyncReason?) {
-        legacyRecovery.reset()
         val released = releaseCodecLocked()
         if (released != null) {
             Log.i(TAG, "解码器已释放" + (reason?.let { "（$it）" } ?: ""))
@@ -1431,9 +1329,6 @@ class VideoDecoder @JvmOverloads constructor(
         val now = now()
         val waitingForInput: Int
         lock.withLock {
-            if (legacyRecovery.suspended && cache.active && legacyRecovery.rejection(now, params.revision) != null) {
-                clearLegacyChainLocked()
-            }
             val c = codec
             if (c != null && !flushing && c !== retiringCodec) {
                 val inputWaitMs = cache.inputWaitMs(now)
