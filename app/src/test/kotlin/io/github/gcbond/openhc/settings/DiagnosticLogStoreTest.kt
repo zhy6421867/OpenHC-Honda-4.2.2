@@ -49,6 +49,15 @@ class DiagnosticLogStoreTest {
     }
 
     @Test
+    fun healthyDiskDoesNotDropQueuedBatchLargerThanMemoryBudget() {
+        val log = File(temp.root, "diag.log")
+        val store = DiagnosticLogStore(pendingLimit = 8)
+        store.init(log)
+        store.appendBatch(listOf("one\n", "two\n", "three\n", "end\n"))
+        assertEquals(DiagnosticLogStore.Snapshot("one\ntwo\nthree\nend\n", null), store.snapshot())
+    }
+
+    @Test
     fun unreadableActiveLogStillExportsPreviousSegment() {
         val directory = temp.newFolder("diag.log")
         File(temp.root, "diag.log.previous").writeText("Previous session\n")

@@ -709,6 +709,12 @@ internal class SettingsView(context: Context) : ScrollView(context) {
             context.getString(R.string.settings_log_save_as_summary),
             actionButton(context, context.getString(R.string.settings_log_save_as)) { saveLogToChosenFolder() },
         )
+        val mark = settingsRow(
+            context,
+            context.getString(R.string.settings_log_mark),
+            context.getString(R.string.settings_log_mark_summary),
+            actionButton(context, context.getString(R.string.settings_log_mark)) { markDiagnosticEvent() },
+        )
         val clear = settingsRow(
             context,
             context.getString(R.string.settings_log_clear),
@@ -719,8 +725,22 @@ internal class SettingsView(context: Context) : ScrollView(context) {
             context,
             context.getString(R.string.settings_group_diagnostic),
             showTitle = !railMode,
-            rows = listOf(view, location, export, saveAs, clear),
+            rows = listOf(mark, view, location, export, saveAs, clear),
         )
+    }
+
+    private fun markDiagnosticEvent() {
+        val app = context.applicationContext as io.github.gcbond.openhc.OpenHcApp
+        val tags = arrayOf("baseline", "phone_camera", "car_camera", "projection_return", "disconnect", "other")
+        android.app.AlertDialog.Builder(context)
+            .setTitle(R.string.settings_log_mark)
+            .setItems(R.array.settings_log_mark_options) { _, index ->
+                val state = app.connection.state.value
+                DiagnosticLog.log("OpenHC-Marker", "[${state.attempt}] user_marker=${tags[index]} phase=${state.phase}")
+                Toast.makeText(context, R.string.settings_log_mark_saved, Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun clearDiagnosticLog() {

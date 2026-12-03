@@ -19,7 +19,7 @@ class DmsdpConfig(
     val deviceId: String,
     /** 本机蓝牙地址 `XX:XX:XX:XX:XX:XX`，统一转成大写。 */
     bluetoothMac: String,
-    /** 本机在这次连接上的 IPv4 地址（USB 网卡或 WiFi）。 */
+    /** 本机在这次连接上的 IPv4 地址（USB 网卡）。 */
     val localIp: String,
     /** 手机的 IPv4 地址（控制连接的对端）。 */
     val phoneIp: String,

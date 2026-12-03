@@ -68,7 +68,7 @@
     <string name="hint_replug_wait">已拔下。再等几秒后插回，就会自动连接。</string>
 
     <!-- 提示与错误 -->
-    <string name="notice_identity_missing">此安装包不含连接参数，只能体验界面，无法连接手机。</string>
+    <string name="notice_identity_missing">安装包不完整，连不了手机，请重新安装。</string>
     <string name="notice_identity_invalid">安装包不完整，连不了手机（%1$s），请重新安装。</string>
     <string name="notice_vpn_required">有线连接需要 VPN 授权：只用来建一块本应用专用的虚拟网卡连手机，不影响车机自己上网。</string>
     <string name="notice_vpn_unavailable">这台车机不能用 VPN，无法有线连接：%1$s</string>
@@ -144,4 +144,15 @@
     <string name="notification_waiting_text">用数据线把华为手机插到车机上</string>
     <string name="notification_replug_text">请拔掉数据线，等 5 秒以上再插回</string>
     <string name="notification_stopping_text">正在断开连接</string>
+    <string name="settings_log_mark">标记实测</string>
+    <string name="settings_log_mark_summary">记录手机和原车操作，方便对照视频与日志</string>
+    <string name="settings_log_mark_saved">已记录实测标记</string>
+    <string-array name="settings_log_mark_options">
+        <item>开始一轮测试</item>
+        <item>手机开相机／拍照／录像</item>
+        <item>切到原车摄像头</item>
+        <item>退出／返回 HiCar 投屏</item>
+        <item>刚才发生断连／黑屏</item>
+        <item>其他操作</item>
+    </string-array>
 </resources>

@@ -48,7 +48,7 @@ android {
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
         // v100 是有线专版的版本号；小/中/大版本分别用个位/十位/百位。
-        val wiredVersion = 102
+        val wiredVersion = 104
         versionCode = 1000 + wiredVersion
         versionName = "0.3.2-android4-usbalt-v$wiredVersion" +
             if (installPreview) "-install-preview" else ""
@@ -75,8 +75,9 @@ android {
 
     buildTypes {
         release {
-            // 代码压缩等协议层稳定后再开；开之前要先补齐保留规则。
-            isMinifyEnabled = false
+            // 与有线版发布构建一致：保留旧 Android 的 USBALT JNI，再启用 R8。
+            isMinifyEnabled = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = if (installPreview) signingConfigs.getByName("debug") else signingConfigs.findByName("release")
         }
     }

@@ -105,21 +105,6 @@ object BluetoothAddressPolicy {
         return BluetoothAddress.format(address)
     }
 
-    /**
-     * 无线连接用的地址：**手填的优先**，没填才用系统里读到的。
-     *
-     * 为什么手填优先：从系统读地址本来就没有可靠办法（安卓 6 起公开接口一律给占位值），只能碰运气去猜厂商写在哪个
-     * 属性里。猜错了会读到一个**看起来合法但其实是别的设备**的地址，二维码里就带着错地址，手机拿去连车机蓝牙永远
-     * 连不上，车机这边只停在「等扫码」、不报任何错——这比读不到更难查。
-     *
-     * 所以让车主手填的地址压过系统读到的值：车主照着「关于本机」填的那一份一定是真的。系统读到的值只在没填时兜底。
-     */
-    fun chooseForWireless(systemProperty: String?, manual: String?): BluetoothChoice {
-        normalize(manual)?.let { return BluetoothChoice(it, BluetoothSource.MANUAL) }
-        normalize(systemProperty)?.let { return BluetoothChoice(it, BluetoothSource.SYSTEM_PROPERTY) }
-        return BluetoothChoice(null, BluetoothSource.UNAVAILABLE)
-    }
-
     /** 第一个字节的「本地管理」位为 1：这类地址是软件编出来的，不会是蓝牙芯片的出厂地址。 */
     fun isLocallyAdministered(address: String): Boolean =
         BluetoothAddress.parse(address)[0].toInt() and 0x02 != 0

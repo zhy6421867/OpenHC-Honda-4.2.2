@@ -174,7 +174,7 @@ class HiCarAuthSessionTest {
     }
 
     @Test
-    fun wirelessHandshakeIsNotSupportedYet() {
+    fun rejectsNonUsbHandshake() {
         val s = session(InMemoryTrustStore(), "x")
         val actions = s.feed(bytes(handshake(true, usb = false)))
         assertIs<AuthFailure.UnsupportedConnection>(actions.filterIsInstance<HiCarAuthAction.Failed>().single().failure)

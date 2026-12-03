@@ -117,7 +117,9 @@ class SocketRunner(
         override fun closeSocket() = closeQuietly(server)
     }
 
-    private class ConnectionResource(id: Int, val socket: Socket, buffers: Int, size: Int) : Resource(id) {
+    private class ConnectionResource(
+        id: Int, val channel: SessionChannel, val socket: Socket, buffers: Int, size: Int,
+    ) : Resource(id) {
         val pool = BufferPool(buffers, size)
         override fun closeSocket() = closeQuietly(socket)
     }
@@ -317,7 +319,7 @@ class SocketRunner(
 
     private fun connect(action: SessionAction.Connect) {
         val socket = Socket()
-        val connection = ConnectionResource(action.id, socket, options.buffersPerConnection, options.readBufferBytes)
+        val connection = ConnectionResource(action.id, action.channel, socket, options.buffersPerConnection, options.readBufferBytes)
         val thread = newThread(action.channel, action.id) {
             try {
                 socket.connect(InetSocketAddress(InetAddress.getByName(action.host), action.port), options.connectTimeoutMillis)
@@ -327,6 +329,7 @@ class SocketRunner(
                 }
                 return@newThread
             }
+            trace("tcp_connected channel=${connection.channel.name} id=${connection.id}")
             post(Input.Connected(action.id))
             readLoop(connection)
         }
@@ -396,6 +399,7 @@ class SocketRunner(
         } catch (e: IOException) {
             if (!udp.closed.get()) {
                 val message = "发 UDP 数据报失败：${describe(e)}"
+                trace("udp_send_failed id=${action.id} type=${e.javaClass.simpleName}")
                 immediate.add { session.onIoError(action.id, message, now()) }
             }
         }
@@ -403,6 +407,7 @@ class SocketRunner(
 
     private fun closeResource(id: Int) {
         val resource = synchronized(lock) { resources.remove(id) } ?: return
+        if (resource is ConnectionResource) trace("tcp_local_close channel=${resource.channel.name} id=$id")
         resource.close()
     }
 
@@ -451,7 +456,7 @@ class SocketRunner(
             if (!listener.closed.get()) post(Input.Failed(action.id, "${action.channel.label}监听出错：${describe(e)}"))
             return
         }
-        val connection = ConnectionResource(action.acceptId, socket, options.buffersPerConnection, options.readBufferBytes)
+        val connection = ConnectionResource(action.acceptId, action.channel, socket, options.buffersPerConnection, options.readBufferBytes)
         if (!register(connection, null)) {
             closeQuietly(socket)
             return
@@ -459,6 +464,7 @@ class SocketRunner(
         rejectExtraConnections(listener, action)
         val address = socket.inetAddress
         val remote = (address as? Inet4Address)?.hostAddress ?: address?.hostAddress ?: ""
+        trace("tcp_accepted channel=${connection.channel.name} id=${connection.id}")
         post(Input.Accepted(action.acceptId, remote))
         readLoop(connection)
     }
@@ -504,12 +510,18 @@ class SocketRunner(
                 input.read(buffer)
             } catch (e: IOException) {
                 connection.pool.give(buffer)
-                if (!connection.closed.get()) post(Input.Failed(connection.id, "读失败：${describe(e)}"))
+                if (!connection.closed.get()) {
+                    trace("tcp_read_failed channel=${connection.channel.name} id=${connection.id} type=${e.javaClass.simpleName}")
+                    post(Input.Failed(connection.id, "读失败：${describe(e)}"))
+                }
                 return
             }
             if (n < 0) {
                 connection.pool.give(buffer)
-                if (!connection.closed.get()) post(Input.Closed(connection.id))
+                if (!connection.closed.get()) {
+                    trace("tcp_read_eof channel=${connection.channel.name} id=${connection.id}")
+                    post(Input.Closed(connection.id))
+                }
                 return
             }
             if (n == 0) {
@@ -536,6 +548,14 @@ class SocketRunner(
     }
 
     // ---------------- 工具 ----------------
+
+    private fun trace(message: String) {
+        // 诊断钩子异常不能影响 I/O 线程或协议调度。
+        try {
+            options.log(message)
+        } catch (_: RuntimeException) {
+        }
+    }
 
     private fun post(input: Input) {
         queue.add(input)

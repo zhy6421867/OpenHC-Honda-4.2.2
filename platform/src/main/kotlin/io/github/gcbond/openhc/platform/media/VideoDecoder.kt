@@ -120,6 +120,9 @@ class VideoDecoder @JvmOverloads constructor(
 
         /** 建不起解码器（没有能用的 H.264 解码器、尺寸不支持等），下一个关键帧会再试。 */
         fun onDecoderUnavailable(detail: String) {}
+
+        /** 只传状态，不含帧内容；可能在界面或解码线程触发，不要阻塞。 */
+        fun onDiagnostic(message: String) {}
     }
 
     class Options(
@@ -225,6 +228,13 @@ class VideoDecoder @JvmOverloads constructor(
 
     /** 视图 Surface 每换一次加一：排着的重放据此判断还算不算数。 */
     private var surfaceGeneration = 0
+
+    private class SurfaceTrace(val generation: Int, val atMs: Long)
+    @Volatile
+    private var surfaceTrace: SurfaceTrace? = null
+    // 仅解码线程访问；一个视图 Surface 只记录第一帧。
+    private var lastSubmittedTrace: SurfaceTrace? = null
+
     private var placeholder: ImageReader? = null
     private var waitNotified = false
     private var maxInputSize = 0
@@ -385,6 +395,8 @@ class VideoDecoder @JvmOverloads constructor(
             if (target === viewSurface) return
             viewSurface = target
             surfaceGeneration++
+            surfaceTrace = if (target != null) SurfaceTrace(surfaceGeneration, now()) else null
+            diagnostic("decoder_surface generation=$surfaceGeneration attached=${target != null} codec_ready=${codec != null}")
             // 排在下面的重放前面：重放出来的最后一帧按新 Surface 重新起拍。
             handler.post(pacerReset)
             val c = codec ?: return
@@ -656,11 +668,13 @@ class VideoDecoder @JvmOverloads constructor(
         if (flushing) return
         if (freshFramesShown != shownMark) {
             Log.i(TAG, "切回后手机已经发来新画面，不用重放")
+            diagnostic("surface_replay skipped=fresh_frame")
             return
         }
         val frames = cache.replayableFrames
         if (frames <= 0) {
             Log.i(TAG, if (frames < 0) "缓存超过上限已作废，不能重放，等手机发新帧" else "缓存里没有送过的帧，不用重放")
+            diagnostic("surface_replay skipped=${if (frames < 0) "cache_limit" else "no_history"}")
             return
         }
         try {
@@ -682,6 +696,7 @@ class VideoDecoder @JvmOverloads constructor(
         replayStartedMs = now()
         replayFrames = frames
         Log.i(TAG, "从关键帧起重放缓存里的 $frames 帧，只上屏最后一帧")
+        diagnostic("surface_replay frames=$frames")
         // 排在 flush 之前已经发出来的回调后面：那些回调执行时 flushing 还是 true，会被丢掉。
         handler.post { lock.withLock { resumeAfterFlushLocked(c) } }
     }
@@ -716,10 +731,17 @@ class VideoDecoder @JvmOverloads constructor(
     }
 
     private fun releaseNow(index: Int, render: Boolean) {
+        val trace = if (render && !outputOnPlaceholder) surfaceTrace else null
+        val c = outputCodec ?: return
         try {
-            outputCodec?.releaseOutputBuffer(index, render)
+            c.releaseOutputBuffer(index, render)
         } catch (e: IllegalStateException) {
             // 解码器刚被别的线程释放。
+            return
+        }
+        if (trace != null && trace !== lastSubmittedTrace && trace === surfaceTrace && c === codec && !outputOnPlaceholder) {
+            lastSubmittedTrace = trace
+            diagnostic("first_frame_submitted generation=${trace.generation} after_surface_ms=${now() - trace.atMs}")
         }
     }
 
@@ -1006,6 +1028,7 @@ class VideoDecoder @JvmOverloads constructor(
         if (!outputOnPlaceholder) closePlaceholderLocked()
         replays.reset()
         installedAtMs = now()
+        diagnostic("decoder_started codec=$codecName size=${sps.width}x${sps.height} tier=$tier placeholder=$outputOnPlaceholder")
         firstInputSeen = false
         freshFedByCodec = 0
         stats.onDecoderReset(installedAtMs)
@@ -1023,7 +1046,10 @@ class VideoDecoder @JvmOverloads constructor(
     /** 释放当前解码器（没有就什么都不做），缓存作废，之后丢帧等关键帧；[reason] 为 null 时不通知。 */
     private fun teardownLocked(reason: ResyncReason?) {
         val released = releaseCodecLocked()
-        if (released != null) Log.i(TAG, "解码器已释放" + (reason?.let { "（$it）" } ?: ""))
+        if (released != null) {
+            Log.i(TAG, "解码器已释放" + (reason?.let { "（$it）" } ?: ""))
+            diagnostic("decoder_released reason=$reason")
+        }
         val lost = cache.clear()
         if (lost > 0) stats.onDropped(lost)
         requireSyncLocked(reason)
@@ -1356,6 +1382,14 @@ class VideoDecoder @JvmOverloads constructor(
             } catch (e: RuntimeException) {
                 Log.e(TAG, "回调出错", e)
             }
+        }
+    }
+
+    private fun diagnostic(message: String) {
+        try {
+            listener.onDiagnostic(message)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "视频诊断回调失败", e)
         }
     }
 

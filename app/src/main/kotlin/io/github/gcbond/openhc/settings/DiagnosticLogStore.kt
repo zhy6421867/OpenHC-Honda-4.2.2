@@ -7,8 +7,8 @@ import java.util.ArrayDeque
 
 /** 应用私有目录中的两代日志，以及磁盘暂时写不了时的内存缓冲。 */
 internal class DiagnosticLogStore(
-    private val segmentBytes: Int = 256 * 1024,
-    private val pendingLimit: Int = 64 * 1024,
+    private val segmentBytes: Int = 512 * 1024,
+    private val pendingLimit: Int = 128 * 1024,
     private val onWriteFailure: (String) -> Unit = {},
 ) {
     data class Snapshot(val content: String, val problem: String?)
@@ -32,17 +32,23 @@ internal class DiagnosticLogStore(
 
     fun location(): String? = synchronized(lock) { active?.absolutePath }
 
-    fun append(line: String) = synchronized(lock) {
-        val bytes = line.toByteArray(Charsets.UTF_8)
-        if (bytes.size <= minOf(segmentBytes, pendingLimit)) {
-            pending.addLast(bytes)
-            pendingBytes += bytes.size
-            while (pendingBytes > pendingLimit) {
-                pendingBytes -= pending.removeFirst().size
+    fun append(line: String) = appendBatch(listOf(line))
+
+    fun appendBatch(lines: List<String>) = synchronized(lock) {
+        for (line in lines) {
+            val bytes = line.toByteArray(Charsets.UTF_8)
+            if (bytes.size <= minOf(segmentBytes, pendingLimit)) {
+                pending.addLast(bytes)
+                pendingBytes += bytes.size
+                // 健康磁盘先落盘，再应用异常情况下的缓冲上限，避免大批量正常事件被丢。
+                if (pendingBytes > pendingLimit && writeFailure == null) persist()
+                while (pendingBytes > pendingLimit) {
+                    pendingBytes -= pending.removeFirst().size
+                    dropped++
+                }
+            } else {
                 dropped++
             }
-        } else {
-            dropped++
         }
         persist()
     }
@@ -91,7 +97,9 @@ internal class DiagnosticLogStore(
             if (sources == null) {
                 problems += "应用日志目录不可用"
             } else {
-                if (sources.parentFile?.isDirectory != true) problems += "应用日志目录不可用"
+                ioProblem {
+                    if (sources.parentFile?.isDirectory != true) throw IOException("应用日志目录不可用")
+                }?.let { problems += it }
                 for (source in listOf(archive(sources), sources)) {
                     ioProblem {
                         if (source.exists()) {

@@ -26,6 +26,7 @@ import io.github.gcbond.openhc.projection.SystemBars
 import io.github.gcbond.openhc.settings.AppSettings
 import io.github.gcbond.openhc.settings.AudioPreferences
 import io.github.gcbond.openhc.settings.ClarityPreferences
+import io.github.gcbond.openhc.settings.DiagnosticLog
 import io.github.gcbond.openhc.settings.LogExport
 import io.github.gcbond.openhc.settings.MediaKeyPreferences
 import io.github.gcbond.openhc.settings.PendingSetting
@@ -76,6 +77,7 @@ class MainActivity : Activity() {
     private var projectionMessage: TextView? = null
 
     private var screen = Screen.HOME
+    private var loggedScreen: Screen? = null
     private var autoShownAttempt = 0
 
     private lateinit var identity: IdentityLoader.Result
@@ -96,6 +98,7 @@ class MainActivity : Activity() {
             if (screen == Screen.HOME && hasWindowFocus()) DisplayArea.measureVisibleArea(this, root)
         }
 
+        logUi("activity_created restored=${savedInstanceState != null}")
         if (savedInstanceState == null) handleLaunch(intent)
         observe()
     }
@@ -116,6 +119,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        logUi("activity_destroy finishing=$isFinishing")
         job?.cancel()
         projectionView?.attachDecoder(null)
         super.onDestroy()
@@ -135,6 +139,10 @@ class MainActivity : Activity() {
         }
         if (screen == Screen.PROJECTION && wired.phase != Phase.PROJECTING) screen = Screen.HOME
         if (wired.phase == Phase.PAIRING && screen == Screen.SETTINGS) screen = Screen.HOME
+        if (loggedScreen != screen) {
+            logUi("page_change from=$loggedScreen")
+            loggedScreen = screen
+        }
 
         when (screen) {
             Screen.HOME -> showHome(wired)
@@ -161,6 +169,7 @@ class MainActivity : Activity() {
             ),
             onShowProjection = {
                 if (wired.phase == Phase.PROJECTING) {
+                    logUi("user_open_projection")
                     screen = Screen.PROJECTION
                     renderCurrent()
                 }
@@ -274,6 +283,7 @@ class MainActivity : Activity() {
                 }
             }
         }
+        view.diagnosticAttempt = state.attempt
         view.fullScreen = DisplayArea.activeFullScreen
         view.immersive = true
         view.setVideoSize(state.videoWidth, state.videoHeight)
@@ -327,8 +337,29 @@ class MainActivity : Activity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
+    private fun logUi(event: String) {
+        val state = controller.state.value
+        DiagnosticLog.log("OpenHC-UI", "[${state.attempt}] $event page=$screen phase=${state.phase} focus=${hasWindowFocus()}")
+    }
+
+    override fun onStart() {
+        super.onStart()
+        logUi("activity_start")
+    }
+
+    override fun onStop() {
+        logUi("activity_stop")
+        super.onStop()
+    }
+
+    override fun onUserLeaveHint() {
+        logUi("user_leave_hint")
+        super.onUserLeaveHint()
+    }
+
     override fun onResume() {
         super.onResume()
+        logUi("activity_resume")
         // 手机点「车机」图标暂停投屏时要回车机桌面，只在界面在前台时处理（见 CarHome）。
         io.github.gcbond.openhc.connection.CarHome.attach(this)
         // 回到前台时手机插着、没在连接、也没在这次插入上点过停止：当作刚插上（插线优先）。
@@ -338,6 +369,7 @@ class MainActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        logUi("window_focus=$hasFocus")
         if (hasFocus && screen == Screen.HOME) {
             root.post {
                 if (screen == Screen.HOME && hasWindowFocus()) DisplayArea.measureVisibleArea(this, root)
@@ -346,6 +378,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        logUi("activity_pause")
         io.github.gcbond.openhc.connection.CarHome.detach(this)
         super.onPause()
     }
@@ -369,6 +402,7 @@ class MainActivity : Activity() {
     @Deprecated("安卓 4.x 上没有 OnBackPressedDispatcher")
     @SuppressLint("GestureBackNavigation")
     override fun onBackPressed() {
+        logUi("user_back")
         when (screen) {
             Screen.SETTINGS -> closeSettings()
             Screen.PROJECTION -> {
@@ -402,7 +436,7 @@ class MainActivity : Activity() {
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         // 被「设备接入」拉起，说明用户在系统框里同意过用本应用打开手机：之后有线会话先等系统自动授权。
         settings.usbAttachAccepted = true
-        Log.i(TAG, "插线拉起")
+        logUi("activity_usb_attach")
         // 这次「接入」是不是真的插上了手机（不是手机切换模式时的重新枚举）：真插上了就直接走有线插入流程。
         controller.checkPlug { real ->
             if (real) requestStart(StartKind.PLUGGED) else requestStart(StartKind.USB_ATTACHED)
@@ -410,6 +444,7 @@ class MainActivity : Activity() {
     }
 
     private fun requestStart(kind: StartKind) {
+        logUi("request_start trigger=$kind")
         pendingStart = kind
         askNextPermission()
     }

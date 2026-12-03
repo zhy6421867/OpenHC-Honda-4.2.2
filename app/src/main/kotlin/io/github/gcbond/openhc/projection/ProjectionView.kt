@@ -62,6 +62,8 @@ class ProjectionView @JvmOverloads constructor(
             if (value) hideSystemBars() else restoreSystemBars()
         }
 
+    internal var diagnosticAttempt = 0
+
     private val surfaceView = SurfaceView(context)
     private val touchMapper = TouchMapper(edgeSlopPx = EDGE_SLOP_DP * resources.displayMetrics.density)
     private var surface: Surface? = null
@@ -76,18 +78,31 @@ class ProjectionView @JvmOverloads constructor(
         keepScreenOn = true
         addView(surfaceView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) = updateSurface(holder.surface)
-
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) =
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                logSurface("surface_created valid=${holder.surface.isValid}")
                 updateSurface(holder.surface)
+            }
 
-            override fun surfaceDestroyed(holder: SurfaceHolder) = updateSurface(null)
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                logSurface("surface_changed size=${width}x$height format=$format")
+                updateSurface(holder.surface)
+            }
+
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                logSurface("surface_destroyed")
+                updateSurface(null)
+            }
         })
+    }
+
+    private fun logSurface(message: String) {
+        io.github.gcbond.openhc.settings.DiagnosticLog.log("OpenHC-Display", "[$diagnosticAttempt] $message")
     }
 
     /** 把画面交给 [decoder]（null 解绑）。换解码器时旧的先收到 null。主线程调用，重复传同一个解码器没有影响。 */
     fun attachDecoder(decoder: VideoDecoder?) {
         if (decoder === attachedDecoder) return
+        logSurface("surface_decoder_bound=${decoder != null}")
         replaceSurfaceListener(
             decoder?.let { d ->
                 SurfaceListener { s ->

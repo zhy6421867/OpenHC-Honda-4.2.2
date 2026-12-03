@@ -45,16 +45,11 @@ import io.github.gcbond.openhc.core.nearby.NearbySession
  * 最后输出 [SessionEvent.Ended]。
  *
  * 不是线程安全的：所有方法在同一个线程上串行调用。视频回调也在这个线程上（[onData] 里）同步执行。
- *
- * 无线连接的 WiFi 阶段也用本类：[WirelessReceiverSession] 在车机 WiFi 地址上建一个内嵌实例，控制通道是通道 3、
- * 认证已在蓝牙上做完（见 [ControlLink.wifi]），之后的设备会话和投屏与有线完全相同。
  */
 class ReceiverSession internal constructor(
     private val config: ReceiverConfig,
     private val videoSink: AccessUnitSink,
     private val layers: Layers,
-    private val link: ControlLink = ControlLink.wired(config),
-    private val ids: IdSource = IdSource(),
 ) : SessionLogic {
 
     /**
@@ -137,8 +132,9 @@ class ReceiverSession internal constructor(
     /** 认证给的 16 字节会话密钥：交给 dmsdp 和 hisight（它们各自复制）后清零。 */
     private var sessionKey: ByteArray? = null
 
-    /** 手机报的 HiCar 版本：有线来自自己的认证，无线来自蓝牙上的认证（[ControlLink.phoneVersion]）。 */
-    private var phoneVersion: String? = link.phoneVersion
+    /** 手机在认证时报告的 HiCar 版本。 */
+    private var phoneVersion: String? = null
+    private var nextEndpointId = 1
 
     /** 等认证监听开好的业务 19 请求。 */
     private val pendingAuthRequests = ArrayList<NearbyOutput.SocketRequest>()
@@ -169,15 +165,6 @@ class ReceiverSession internal constructor(
         }
     }
 
-    init {
-        // 无线的 WiFi 阶段：认证已经在蓝牙上做完，会话密钥直接交进来，业务 20 的请求一到就可以回。
-        link.takeSessionKey()?.let {
-            sessionKey = it
-            authAnswered = true
-            authSucceeded = true
-        }
-    }
-
     override val isEnded: Boolean get() = ended
 
     override val nextTickAtMillis: Long?
@@ -199,7 +186,10 @@ class ReceiverSession internal constructor(
         check(!started) { "start 只能调用一次" }
         started = true
         return session { out ->
-            val listener = listen(SessionChannel.CONTROL, link.bindHost, link.port, link.requireLocalHost, out)
+            // 初次监听时 USB 网卡可能还没起来；通配监听只接受连到 USB 本机地址的连接。
+            val filter = config.controlBindHost == ReceiverConfig.WILDCARD && config.controlLocalFilter
+            val requiredLocal = if (filter) config.localIp else null
+            val listener = listen(SessionChannel.CONTROL, config.controlBindHost, config.controlPort, requiredLocal, out)
             controlListener = listener
             control = listener.accept
         }
@@ -468,8 +458,6 @@ class ReceiverSession internal constructor(
      */
     private fun onSocketRequest(request: NearbyOutput.SocketRequest, out: Out) {
         when {
-            request.businessId == NearbySession.BUSINESS_AUTH && link.preAuthenticated ->
-                reject(request, "认证已在蓝牙上做完", out)
             request.businessId == NearbySession.BUSINESS_AUTH -> {
                 val listener = authListener
                 when {
@@ -496,7 +484,7 @@ class ReceiverSession internal constructor(
     }
 
     private fun isDmsdpRequest(request: NearbyOutput.SocketRequest) =
-        request.businessId == NearbySession.BUSINESS_DMSDP && request.channel == link.channel &&
+        request.businessId == NearbySession.BUSINESS_DMSDP && request.channel == NearbySession.CHANNEL_USB &&
             request.tag == NearbySession.TAG_DMSDP
 
     private fun acceptDmsdp(request: NearbyOutput.SocketRequest, out: Out) {
@@ -903,7 +891,7 @@ class ReceiverSession internal constructor(
     }
 
     private fun newEndpoint(channel: SessionChannel, kind: Kind): Endpoint {
-        val ep = Endpoint(ids.next(), channel, kind)
+        val ep = Endpoint(nextEndpointId++, channel, kind)
         endpoints[ep.id] = ep
         return ep
     }

@@ -10,7 +10,7 @@
 ## 承载
 
 认证消息**不走**控制通道（nearby 帧）。握手完成后，手机在控制通道上请求车机为业务 19（标签 `hicarAuth`）
-新开一条 TCP（无线时是蓝牙上的一条 RFCOMM 子通道）；车机监听、把端口回给手机，手机连进来。之后这条连接上的字节全部交给本模块：
+新开一条 TCP；车机监听、把端口回给手机，手机连进来。之后这条连接上的字节全部交给本模块：
 
 ```
 认证 TCP 收到的字节 ──▶ HiCarAuthSession.feed(bytes, offset, length)
@@ -23,9 +23,7 @@ TCP 断开 ──────────────▶ HiCarAuthSession.onConn
 这条 TCP 上是一个接一个的 UTF-8 JSON 对象，没有长度头也没有换行，单条上限 10240 字节；分帧在本模块里做。
 本模块不碰 Socket、不开线程、不计时；超时与断线由调用方处理。
 
-无线连接用 `HiCarAuthConfig(…, pin = 当前连接码, usbConnection = false)`：握手应答里 `usb_connection` 为 false、
-不下发 `pin_code`（手机从二维码或用户输入拿到连接码），首次配对的口令就是二维码和屏幕上显示的那个连接码；
-之后的认证消息与有线逐字节相同。手机握手里的 `usb_connection` 和配置不一致时按 `UnsupportedConnection` 失败。
+手机握手必须声明 `usb_connection=true`，否则按 `UnsupportedConnection` 失败。
 
 ## 接口分层
 

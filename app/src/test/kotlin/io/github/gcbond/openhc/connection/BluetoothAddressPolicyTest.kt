@@ -13,29 +13,6 @@ class BluetoothAddressPolicyTest {
     private val property = "0A:1B:2C:3D:4E:5F"
     private val manual = "02:12:34:56:78:9A"
 
-    /**
-     * 无线也用**手填的优先**：从系统读地址本来就靠猜厂商写在哪个属性里，猜错会读到一个看起来合法、
-     * 其实是别的设备的地址，二维码带着它手机永远连不上、车机这边还不报错。车主照着「关于本机」填的一定是真的。
-     */
-    @Test
-    fun wirelessPrefersManualOverSystemProperty() {
-        assertEquals(
-            BluetoothChoice(manual, BluetoothSource.MANUAL),
-            BluetoothAddressPolicy.chooseForWireless(property, manual),
-            "两者都有时用手填的",
-        )
-        assertEquals(
-            BluetoothChoice(property, BluetoothSource.SYSTEM_PROPERTY),
-            BluetoothAddressPolicy.chooseForWireless(property, null),
-            "没手填才用系统读到的",
-        )
-        assertEquals(
-            BluetoothChoice(property, BluetoothSource.SYSTEM_PROPERTY),
-            BluetoothAddressPolicy.chooseForWireless(property, "  "),
-            "手填是空白等于没填",
-        )
-    }
-
     @Test
     fun locallyAdministeredBitIsDetected() {
         assertEquals(true, BluetoothAddressPolicy.isLocallyAdministered("02:12:34:56:78:9A"))

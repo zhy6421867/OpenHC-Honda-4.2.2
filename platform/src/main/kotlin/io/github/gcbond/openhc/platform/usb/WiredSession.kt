@@ -93,6 +93,8 @@ class WiredSession(
     private var target: String? = null
     private var onGranted: ((UsbDevice) -> Unit)? = null
     private var carInfoSent = false
+    private var lastUsbSnapshot: String? = null
+    private var lastUsbDeviceKeys: List<String>? = null
 
     /** 发 carInfo 时已经存在的 USB 网卡设备，不是这次切过来的，不去碰。 */
     private var staleNcm: Set<String> = emptySet()
@@ -156,8 +158,11 @@ class WiredSession(
         val devices = try {
             usb.deviceList.values.toList()
         } catch (e: RuntimeException) {
+            lastUsbDeviceKeys = null
+            logUsbSnapshot("unavailable=${e.javaClass.simpleName}")
             return
         }
+        recordUsbListChange(devices)
         when (phase) {
             Phase.WAIT_PHONE -> {
                 val normal = devices.firstOrNull { UsbDescriber.phoneMode(it) == PhoneUsbMode.NORMAL }
@@ -174,9 +179,34 @@ class WiredSession(
                 it.deviceName !in staleNcm && UsbDescriber.phoneMode(it) == PhoneUsbMode.NCM
             }?.let { onNcmDevice(it) }
             Phase.PERMISSION_NCM, Phase.CONNECTED ->
-                if (devices.none { it.deviceName == target }) end(WiredEndReason.PHONE_UNPLUGGED)
+                if (devices.none { it.deviceName == target }) {
+                    log("usb_target_missing source=device_list phase=$phase node=$target")
+                    end(WiredEndReason.PHONE_UNPLUGGED)
+                }
             Phase.IDLE, Phase.ENDED -> Unit
         }
+    }
+
+    private fun recordUsbListChange(devices: List<UsbDevice>) {
+        val summary = try {
+            val phones = devices.asSequence()
+                .filter { HuaweiPhone.isHuaweiVendor(it.vendorId) || it.deviceName == target }
+                .sortedBy { it.deviceName }.take(8).toList()
+            val keys = phones.map { "${it.deviceName}:${it.vendorId}:${it.productId}" }
+            if (keys == lastUsbDeviceKeys) return
+            val modes = phones.map { UsbDescriber.phoneMode(it) }
+            lastUsbDeviceKeys = keys
+            keys.indices.joinToString(",") { "${keys[it]}:${modes[it]}" }.ifEmpty { "none" }
+        } catch (e: RuntimeException) {
+            "unavailable=${e.javaClass.simpleName}"
+        }
+        logUsbSnapshot(summary)
+    }
+
+    private fun logUsbSnapshot(summary: String) {
+        if (summary == lastUsbSnapshot) return
+        lastUsbSnapshot = summary
+        log("usb_device_list phase=$phase phones=$summary")
     }
 
     private fun beginPhonePermission(device: UsbDevice) {
@@ -326,6 +356,7 @@ class WiredSession(
     private fun permissionGranted(device: UsbDevice) {
         val next = onGranted ?: return
         onGranted = null
+        log("usb_permission_granted phase=$phase node=${device.deviceName}")
         next(device)
     }
 
@@ -337,8 +368,14 @@ class WiredSession(
             if (phase == Phase.ENDED) return
             val device = UsbCompat.deviceExtra(intent) ?: return
             when (intent.action) {
-                UsbManager.ACTION_USB_DEVICE_ATTACHED -> scanDevices()
-                UsbManager.ACTION_USB_DEVICE_DETACHED -> onDetached(device)
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    log("usb_session_broadcast=attached phase=$phase node=${device.deviceName}")
+                    scanDevices()
+                }
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    log("usb_session_broadcast=detached phase=$phase node=${device.deviceName} target=${device.deviceName == target}")
+                    onDetached(device)
+                }
                 permissionAction ->
                     onPermissionResult(device, intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false))
             }
@@ -361,6 +398,7 @@ class WiredSession(
 
     private val dataPathListener = object : NcmDataPath.Listener {
         override fun onLinkDown(reason: NcmDataPath.LinkDown) {
+            log("usb_data_path_down reason=$reason")
             // 在搬运线程上被调用，转到工作线程收尾（收尾要等搬运线程退出）。
             handler?.post {
                 if (phase != Phase.CONNECTED) return@post
@@ -390,6 +428,7 @@ class WiredSession(
 
     private fun end(reason: WiredEndReason, detail: String? = null) {
         if (phase == Phase.ENDED) return
+        log("wired_end_begin reason=$reason phase=$phase node=$target")
         enterPhase(Phase.ENDED)
         onGranted = null
         handler?.removeCallbacksAndMessages(null)

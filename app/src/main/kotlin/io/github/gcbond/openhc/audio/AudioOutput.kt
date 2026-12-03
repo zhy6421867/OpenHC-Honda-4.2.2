@@ -41,8 +41,6 @@ import java.util.EnumMap
 internal class AudioOutput(
     context: Context,
     private val attemptId: Int,
-    /** 无线连接：音乐和导航多垫 [WIRELESS_CUSHION_MILLIS]（[AudioTuning.withCushion]），电话、提示与语音、铃声不垫。 */
-    private val wireless: Boolean = false,
     /** 我们是不是在替手机拿着媒体焦点，变化时在焦点线程上回调（媒体按钮会话跟着它建和关）。 */
     private val mediaFocusChanged: (Boolean) -> Unit = {},
     /** 把车机的焦点变化告诉手机（实现方投到协议线程上发）。 */
@@ -68,15 +66,6 @@ internal class AudioOutput(
     private var focus: AudioFocusController? = null
     private var closed = false
     private var muted = 0L
-
-    /**
-     * 视频是不是在播（决定音乐用厚缓冲还是薄缓冲）。
-     *
-     * 视频链路只要十几毫秒，音频厚缓冲却要一秒多，差一秒就是音画不同步（实测安卓 9 车机播视频时很明显）。
-     * 播视频时音乐改用薄缓冲，纯听音乐时用厚缓冲保证不断音。
-     */
-    @Volatile
-    private var videoActive = false
 
     /**
      * 一个播放器对应的一路声音。[lane] 是这一路的编号（[AudioPacket.lane]，见 [AudioBus.lane]）：手机往一路声音里混进
@@ -207,18 +196,6 @@ internal class AudioOutput(
         }
     }
 
-    /**
-     * 视频开始/停止出帧时由视频侧调用。
-     *
-     * 只影响**之后新建**的音乐播放器：已经在播的播放器换缓冲要重建音轨，会断一下声音，比不同步更难受。
-     * 实际使用中投屏时视频流一直在，第一个音乐播放器建出来就是对的。
-     */
-    fun onVideoActive(active: Boolean) {
-        if (videoActive == active) return
-        videoActive = active
-        DiagnosticLog.log(TAG, "[$attemptId] 视频${if (active) "开始出帧，音乐改用薄缓冲（保证音画同步）" else "停止出帧，音乐恢复厚缓冲"}")
-    }
-
     /** 连接结束：停掉播放、放掉焦点、写完抓包。只在调度线程上调用（执行器已经停了，不会再有回调）。 */
     override fun close() {
         val all = synchronized(lock) {
@@ -333,10 +310,7 @@ internal class AudioOutput(
         }
         val usage = usageOf(packet.route)
         val stream = Stream(key, usage)
-        // 播视频时音乐不垫：垫下去就是一秒的音画不同步。纯听音乐时垫（无线还要再多垫一点）。
-        val videoThin = videoActive && usage == AudioUsage.MEDIA
-        val cushioned = wireless && !videoThin && (usage == AudioUsage.MEDIA || usage == AudioUsage.NAVIGATION)
-        stream.player = AudioPlayer(format, stream, if (cushioned) tuning.withCushion(WIRELESS_CUSHION_MILLIS) else tuning, usage)
+        stream.player = AudioPlayer(format, stream, tuning, usage)
         volumes[usage]?.let { stream.player.setVolume(it) }
         streams[key] = stream
         DiagnosticLog.log(
@@ -370,9 +344,6 @@ internal class AudioOutput(
 
         /** 每一路每这么多包记一行统计（媒体 AAC 约 10 秒）。 */
         const val STATS_EVERY = 500L
-
-        /** 无线时音乐和导航多攒的毫秒数：车机扫描 WiFi 时投屏信道一次停 0.1～0.3 秒，留点余量。 */
-        const val WIRELESS_CUSHION_MILLIS = 300
 
         /** 控制连接上的声音这么久之内收到过，就算还在放。 */
         private const val CONTROL_AUDIO_ACTIVE_MS = 1_500L

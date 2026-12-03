@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.os.Build
 import io.github.gcbond.openhc.connection.ConnectionController
+import io.github.gcbond.openhc.settings.DiagnosticEnvironment
 import io.github.gcbond.openhc.settings.DiagnosticLog
 import io.github.gcbond.openhc.startup.ProjectionSurfacer
 
@@ -31,7 +32,13 @@ class OpenHcApp : Application() {
         super.onCreate()
         // 诊断日志要尽早初始化：后面各层的连接日志都往这个文件里写。
         DiagnosticLog.init(this)
-        DiagnosticLog.log(DiagnosticLog.TAG, "应用启动 ${BuildConfig.VERSION_NAME} API=${Build.VERSION.SDK_INT}")
+        val now = System.currentTimeMillis()
+        DiagnosticLog.log(
+            DiagnosticLog.TAG,
+            "应用启动 ${BuildConfig.VERSION_NAME} API=${Build.VERSION.SDK_INT} timeline=2 " +
+                "epoch_ms=$now offset_ms=${java.util.TimeZone.getDefault().getOffset(now)} mono=elapsedRealtime",
+        )
+        DiagnosticEnvironment.register(this)
         registerActivityLifecycleCallbacks(uiVisibility)
         connection.addHostListener { surfacer.onStateChanged() }
     }

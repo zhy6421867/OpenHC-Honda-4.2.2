@@ -6,7 +6,7 @@ import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
+import io.github.gcbond.openhc.settings.DiagnosticLog
 import java.lang.ref.WeakReference
 
 /**
@@ -55,20 +55,20 @@ internal object CarHome {
             val age = now - sessionReadyAt
             if (!startupPauseSeen && sessionReadyAt != 0L && age in 0..STARTUP_WINDOW_MS) {
                 startupPauseSeen = true
-                Log.i(TAG, "（$label）设备会话就绪后 ${age}ms 手机暂停投屏，按启动竞态忽略，不回车机桌面")
+                DiagnosticLog.log(TAG, "（$label）projection_pause ignored_startup session_age_ms=$age")
                 return@post
             }
             startupPauseSeen = true
             val front = activity?.get()
             if (front == null || front.isFinishing) {
-                Log.i(TAG, "（$label）手机暂停投屏（点了「车机」图标）：OpenHC 不在前台，不用处理")
+                DiagnosticLog.log(TAG, "（$label）projection_pause already_background")
                 return@post
             }
             try {
                 front.startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                Log.i(TAG, "（$label）手机暂停投屏（点了「车机」图标）：回车机桌面，连接保持")
+                DiagnosticLog.log(TAG, "（$label）projection_pause requested_car_home")
             } catch (e: ActivityNotFoundException) {
-                Log.w(TAG, "（$label）回车机桌面失败：找不到桌面（${e.message}），改为把 OpenHC 退到后台")
+                DiagnosticLog.log(TAG, "（$label）projection_pause home_unavailable moving_to_background")
                 front.moveTaskToBack(true)
             }
         }

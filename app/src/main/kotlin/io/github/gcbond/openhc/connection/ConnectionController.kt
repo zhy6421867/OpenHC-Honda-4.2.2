@@ -204,7 +204,7 @@ class ConnectionController(context: Context) {
             releaseForeground()
             return@post
         }
-        Log.i(TAG, "用户停止第 ${current.id} 次连接")
+        DiagnosticLog.log(TAG, "[${current.id}] user_stop")
         current.causes.onUserStop()
         teardown(current)
     }
@@ -277,7 +277,7 @@ class ConnectionController(context: Context) {
     /** 前台服务不是自己要退出、却被销毁了：没有保活，停掉连接。 */
     fun onServiceDestroyed() = post {
         if (!wantsForeground) return@post
-        Log.w(TAG, "前台服务被系统结束，停止连接")
+        DiagnosticLog.log(TAG, "[${attempt?.id ?: 0}] foreground_service_unexpected_destroy")
         wantsForeground = false
         connectionWanted = false
         val current = attempt
@@ -292,7 +292,7 @@ class ConnectionController(context: Context) {
 
     private fun onStartRequest(trigger: StartTrigger) {
         val decision = StartPolicy.decide(trigger, connectionWanted || attempt != null, gateOpen())
-        Log.i(TAG, "开始请求（$trigger）：$decision")
+        DiagnosticLog.log(TAG, "[${attempt?.id ?: 0}] start_request trigger=$trigger decision=$decision")
         when (decision) {
             StartDecision.IGNORE -> Unit
             StartDecision.START -> {
@@ -465,6 +465,9 @@ class ConnectionController(context: Context) {
             }
         }
         val causes = EndCauseTracker()
+        // 仅协议线程使用：码流连续断档时别刷掉更早的 USB 或界面事件。
+        var lastVideoGapLog = -1L
+        var suppressedVideoGaps = 0
         var wired: WiredSession? = null
         var wiredEnded = false
         var replugRequired = false
@@ -511,8 +514,23 @@ class ConnectionController(context: Context) {
 
     /** 会话事件，在协议线程上。 */
     private fun onProtocolEvent(current: Attempt, event: SessionEvent) {
-        if (event is SessionEvent.Diagnostic && event.layer != SessionLayer.AUTH) {
+        // 其他协议层的诊断可能包含原始头部、设备字段或正文；只导出这几类状态变化。
+        if (event is SessionEvent.Diagnostic && event.layer != SessionLayer.AUTH &&
+            !(event.layer == SessionLayer.DMSDP &&
+                (event.message.startsWith("ServiceStatusChanged(") || event.message.startsWith("KeepAlivePeriodChanged("))) &&
+            !(event.layer == SessionLayer.SESSION && event.message.contains("连接被手机关闭")) &&
+            !(event.layer == SessionLayer.HISIGHT && event.message.startsWith("视频断档："))
+        ) {
             Log.d(TAG_SESSION, "[${current.id}] $event")
+        } else if (event is SessionEvent.Diagnostic && event.layer == SessionLayer.HISIGHT) {
+            val now = SystemClock.elapsedRealtime()
+            if (current.lastVideoGapLog < 0 || now - current.lastVideoGapLog >= 1_000) {
+                DiagnosticLog.log(TAG_SESSION, "[${current.id}] $event suppressed_since_last=${current.suppressedVideoGaps}")
+                current.lastVideoGapLog = now
+                current.suppressedVideoGaps = 0
+            } else {
+                current.suppressedVideoGaps++
+            }
         } else {
             DiagnosticLog.log(TAG_SESSION, "[${current.id}] $event")
         }
@@ -544,18 +562,54 @@ class ConnectionController(context: Context) {
                 mutableDecoder.value = it
             }
         }
-        // 有视频流了：让音频改用薄缓冲。视频解码到上屏只要 13ms，音频厚缓冲却要 1000ms，
-        // 差一秒就是音画不同步（实测安卓 9 车机播视频时很明显）。
-        current.audio.onVideoActive(true)
         decoder.prepare(video.width, video.height, video.fps)
     }
 
     private inner class DecoderListener(private val attemptId: Int) : VideoDecoder.Listener {
+        private var lastInput = 0L
+        private var lastOutput = 0L
+        private var inputQuietMs = 0L
+        private var outputQuietMs = 0L
+        private var lastSummaryAt = 0L
+
+        override fun onDiagnostic(message: String) {
+            DiagnosticLog.log("OpenHC-Video", "[$attemptId] $message")
+        }
+
+        override fun onStats(stats: io.github.gcbond.openhc.platform.media.VideoStats) {
+            val hasInput = stats.totalInput != lastInput
+            val hasOutput = stats.totalDecoded != lastOutput
+            val previousInputQuiet = inputQuietMs
+            val previousOutputQuiet = outputQuietMs
+            inputQuietMs = if (hasInput || stats.totalInput == 0L) 0 else inputQuietMs + stats.windowMs
+            outputQuietMs = if (hasOutput || stats.totalInput == 0L || stats.codecName == null) 0 else outputQuietMs + stats.windowMs
+            lastInput = stats.totalInput
+            lastOutput = stats.totalDecoded
+            val now = SystemClock.elapsedRealtime()
+            val inputTransition = (inputQuietMs >= 2_000) != (previousInputQuiet >= 2_000)
+            val outputTransition = (outputQuietMs >= 2_000) != (previousOutputQuiet >= 2_000)
+            if (inputTransition || outputTransition || (stats.totalInput > 0 && now - lastSummaryAt >= 20_000)) {
+                lastSummaryAt = now
+                onDiagnostic(
+                    "video_window input=${stats.totalInput} decoded=${stats.totalDecoded} " +
+                        "in_fps=${stats.inputFps} out_fps=${stats.decodedFps} replayed=${stats.replayed} " +
+                        "input_quiet_ms=$inputQuietMs output_quiet_ms=$outputQuietMs " +
+                        "prev_input_quiet_ms=$previousInputQuiet prev_output_quiet_ms=$previousOutputQuiet " +
+                        "wait_key=${stats.waitingForKeyFrame} pending=${stats.pendingFrames} codec=${stats.codecName}",
+                )
+            }
+        }
+
+        override fun onKeyFrameNeeded(reason: VideoDecoder.ResyncReason) {
+            onDiagnostic("waiting_key_frame reason=$reason")
+        }
+
         override fun onVideoSizeChanged(width: Int, height: Int) {
             post { if (attempt?.id == attemptId) apply(ConnectionSignal.VideoSize(width, height)) }
         }
 
         override fun onDecoderUnavailable(detail: String) {
+            onDiagnostic("decoder_unavailable")
             post { if (attempt?.id == attemptId) apply(ConnectionSignal.DecoderProblem(detail)) }
         }
     }
@@ -687,6 +741,7 @@ class ConnectionController(context: Context) {
     /** 按顺序收尾，见类注释。可重复调用。 */
     private fun teardown(current: Attempt) {
         if (current.tearingDown) return
+        DiagnosticLog.log(TAG, "[${current.id}] teardown_begin phase=${state.value.phase}")
         current.tearingDown = true
         current.inputReady = false
         MediaKeys.gone(current.keys)
@@ -730,9 +785,9 @@ class ConnectionController(context: Context) {
         val keepConnecting = connectionWanted && current.replugRequired && cause !is EndCause.UserStop
         // 等切换时已经拔下够久：不用再等拔线重插。
         val replugPending = current.replugRequired && !current.replugSatisfied
-        Log.i(
+        DiagnosticLog.log(
             TAG,
-            "第 ${current.id} 次连接已收尾：$cause；" + when {
+            "[${current.id}] teardown_done cause=$cause wait_replug=$replugPending keep_connecting=$keepConnecting；" + when {
                 !current.replugRequired -> "没有发过 carInfo"
                 replugPending -> "这次插入已经用过，要拔线等 5 秒再插"
                 else -> "手机已经拔下够久，可以直接再插"
@@ -753,8 +808,14 @@ class ConnectionController(context: Context) {
 
     private fun gateOpen(): Boolean {
         val now = SystemClock.elapsedRealtime()
-        if (gate.isArmed) gate.onPresence(phonePresent(), now)
+        if (gate.isArmed) noteGatePresence(phonePresent(), now)
         return gate.isOpen(now)
+    }
+
+    private fun noteGatePresence(present: Boolean, now: Long) {
+        val old = gate.phoneAway
+        gate.onPresence(present, now)
+        if (old != gate.phoneAway) DiagnosticLog.log(TAG, "replug_observed phone_present=$present")
     }
 
     /** 闸门关着时每半秒查一次手机在不在：用户没在连接时也查，好判断下一次插线是不是拔够了时间。 */
@@ -770,10 +831,10 @@ class ConnectionController(context: Context) {
             if (!gate.isArmed) return
             val now = SystemClock.elapsedRealtime()
             val present = phonePresent()
-            gate.onPresence(present, now)
+            noteGatePresence(present, now)
             if (gate.isOpen(now)) {
                 gate.disarm()
-                Log.i(TAG, "手机已拔下 ${REPLUG_ABSENT_MS / 1000} 秒以上，可以重新连接")
+                DiagnosticLog.log(TAG, "replug_wait_satisfied absence_ms=$REPLUG_ABSENT_MS wanted=$connectionWanted")
                 if (connectionWanted && attempt == null) beginAttempt()
                 return
             }

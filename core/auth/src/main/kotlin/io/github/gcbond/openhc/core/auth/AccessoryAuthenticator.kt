@@ -122,7 +122,7 @@ sealed class AuthFailure {
         override fun toString(): String = "NotTrusted"
     }
 
-    /** 握手声明的连接方式（`usb_connection`）和本会话的配置不一致：有线会话收到无线握手，或反过来。 */
+    /** 有线会话收到的握手没有声明 `usb_connection=true`。 */
     object UnsupportedConnection : AuthFailure() {
         override fun toString(): String = "UnsupportedConnection"
     }

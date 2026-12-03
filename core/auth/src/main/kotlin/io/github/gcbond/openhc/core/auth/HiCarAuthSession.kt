@@ -14,17 +14,16 @@ import java.security.SecureRandom
 /**
  * 一条认证连接上的 HiCar 认证会话（外层 `oper_type` 消息）。
  *
- * 承载：手机在控制通道上请求为业务 19（标签 `hicarAuth`）新开一条连接，车机监听并回端口，手机连进来；
- * 有线时是一条 TCP，无线时是蓝牙上的一条 RFCOMM 子通道，上面的格式完全相同。
+ * 承载：手机在控制通道上请求为业务 19（标签 `hicarAuth`）新开一条 TCP，车机监听并回端口，手机连进来。
  * 之后这条连接上的字节全部交给本类（[feed]），本类返回要写回同一条连接的字节（[HiCarAuthAction.Send]）。
  * 消息格式：
  * - 手机 → 车机 `oper_type=1` 设备握手：`data` 是 JSON 字符串，内含 `deviceId`、`has_pin`、`usb_connection` 等；
  * - 车机 → 手机 `oper_type=1` 应答：`version, discover_type, oper_type, data` + `usb_connection`；
- *   有线首次配对再加 `pin_code`（6 位数字字符串），无线不带（手机从二维码或用户输入拿到连接码）；
+ *   首次配对再加 `pin_code`（6 位数字字符串）；
  *   `data` 是车机信息（值全是字符串）的 JSON 文本；
  * - 双向 `oper_type=3`：`data` 是一条认证库消息（HiChain JSON）的文本，交给 [AccessoryAuthenticator]。
  *
- * 握手里的 `usb_connection` 必须和 [HiCarAuthConfig.usbConnection] 一致，否则按
+ * 握手里的 `usb_connection` 必须为 `true`，否则按
  * [AuthFailure.UnsupportedConnection] 失败。
  *
  * 重发的设备握手：手机刚从免码回连改走输码时，会在约 150 ms 内把设备握手连发两遍、中间没有认证数据（2026-11 用户日志）。
@@ -127,8 +126,7 @@ class HiCarAuthSession(
         mode = null
         val phone = PhoneHandshake(deviceId, hasPin, usbConnection, version, body)
         handshake = phone
-        if (usbConnection != config.usbConnection) {
-            // 有线会话收到无线握手，或反过来：两边对连接方式的理解不一致。
+        if (!usbConnection) {
             isFinished = true
             return listOfNotNull(repeat, HiCarAuthAction.Note("手机握手：$flags"), HiCarAuthAction.Failed(AuthFailure.UnsupportedConnection))
         }
@@ -145,9 +143,8 @@ class HiCarAuthSession(
         mode = authMode
         val info = CompactJson.writeStringMap(deviceInfo(phone))
         val response = StringBuilder(envelopeHead(OPER_HANDSHAKE, info))
-            .append(",\"usb_connection\":").append(config.usbConnection)
-        // 无线时手机已经从二维码或用户输入拿到连接码，车机不下发。
-        if (pin != null && config.usbConnection) response.append(",\"pin_code\":").append(CompactJson.quote(pin))
+            .append(",\"usb_connection\":true")
+        if (pin != null) response.append(",\"pin_code\":").append(CompactJson.quote(pin))
         response.append('}')
         return listOfNotNull(
             repeat,
@@ -229,22 +226,13 @@ class HiCarAuthConfig(
     val selfAuthId: String,
     /** 车机应答外层 `version` 字段的取值。协议常量，不在本模块写死，由调用方提供。 */
     val envelopeVersion: String,
-    /**
-     * 首次配对用的 6 位连接码；为 null 时会话在需要时自己随机生成（只限有线：车机在握手应答里把它发给手机）。
-     * 无线时必须给出：就是二维码里、屏幕上显示的那一个。
-     */
+    /** 首次配对用的 6 位连接码；为 null 时自动生成，通过握手应答发给手机。 */
     val pin: String? = null,
-    /**
-     * 这条认证连接是不是有线（写进握手应答的 `usb_connection`）。默认有线；无线（蓝牙 RFCOMM 子通道）传 false：
-     * 应答里 `usb_connection` 为 false、不带 `pin_code`，手机的握手也必须声明 `usb_connection=false`。
-     */
-    val usbConnection: Boolean = true,
 ) {
     init {
         AccessoryAuthConfig.requireAuthId(selfAuthId, "selfAuthId")
         require(envelopeVersion.isNotEmpty()) { "envelopeVersion 不能为空" }
         if (pin != null) require(PinCodes.isValid(pin)) { "连接码必须是 6 位 ASCII 数字" }
-        require(usbConnection || pin != null) { "无线认证必须给出当前连接码（二维码和屏幕上显示的那一个）" }
     }
 
     override fun toString(): String = "HiCarAuthConfig(pin=${if (pin == null) "自动生成" else "已指定"})"

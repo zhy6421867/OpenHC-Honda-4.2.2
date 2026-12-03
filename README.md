@@ -6,6 +6,8 @@ OpenHC 安卓 4.1～7.x 车机（minSdk 16）有线分支，专注 USB 有线连
 
 项目由车主发起并维护，本分支的代码修改与构建主要借助 AI 完成。维护者提出需求、组织实车测试并决定发布；每个版本区分电脑测试与实车结果。
 
+**v104 为诊断源码预发布。** 已发布的安装包请以对应版本的 Release 为准；v104 日志采集见 [实测说明](docs/V104_DIAGNOSTICS.md)。
+
 ## 构建
 
 使用 JDK 17、Android SDK Platform 36、Build Tools 35.0.0 和 NDK `23.2.8568313`；仓库的 Gradle Wrapper 使用 Gradle 8.13。在 Windows 以 `gradlew.bat` 替换下面的 `./gradlew`。

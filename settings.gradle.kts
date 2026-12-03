@@ -31,7 +31,7 @@ include(":core:hisight")
 // 会话编排：把上面几层串成一次完整连接，并提供基于 java.net 的阻塞 I/O 执行器（纯 JVM）。
 include(":core:session")
 
-// 安卓适配层（USB、网络、解码、蓝牙、WiFi）。
+// 安卓适配层（USB、网络、解码）。
 include(":platform")
 
 // 应用本体。
