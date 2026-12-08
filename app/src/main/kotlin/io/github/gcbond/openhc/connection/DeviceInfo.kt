@@ -8,6 +8,17 @@ import android.util.DisplayMetrics
 import android.view.Display
 import io.github.gcbond.openhc.platform.media.DisplayRefreshRate
 
+/**
+ * 一个蓝牙地址候选值，以及它是从哪儿读到的（只用于设置页诊断展示）。
+ *
+ * [usable] 为 false 表示读到了、但值不能直接用于二维码（占位值或格式不对），界面上会标出来。
+ */
+internal data class BluetoothAddressCandidate(
+    val address: String,
+    val source: String,
+    val usable: Boolean = true,
+)
+
 /** 从系统读车机的蓝牙地址和屏幕参数。 */
 internal object DeviceInfo {
 
@@ -66,6 +77,51 @@ internal object DeviceInfo {
 
     private fun usable(raw: String?): String? = BluetoothAddressPolicy.normalize(raw)
 
+    /**
+     * 把所有能读到的蓝牙地址候选都列出来（含来源名），给设置页「自动读取」做诊断用。
+     *
+     * [systemBluetoothAddress] 只返回第一个能用的值；一旦那个值其实是错的（例如某个厂商属性里存的是别的设备的地址），
+     * 车主没法知道错在哪、也没法判断该手填哪个。这里把每个来源的值都摊开，车主可以对着「关于本机」挑正确的那个。
+     *
+     * 同一个地址可能被好几个属性重复记录，这里按地址去重，来源名用「、」连起来，列表才不会太长。
+     * 占位值（全 0、全 F、`02:00:00:00:00:00`）和格式不对的值也会列出来，但标记为不可用——车主能看出
+     * 「这个属性确实存在、只是里面是占位值」，这对判断车机把真地址放在哪很有用。
+     */
+    fun bluetoothAddressCandidates(context: Context? = null): List<BluetoothAddressCandidate> {
+        val raw = ArrayList<Pair<String, String>>()
+        // 与 systemBluetoothAddress 的顺序一致：最可靠的排在最前面。
+        internalServiceAddress()?.let { raw += it to "蓝牙服务内部接口" }
+        for (key in BluetoothAddressPolicy.PROPERTY_KEYS) {
+            systemProperty(key)?.let { raw += it to "属性 $key" }
+        }
+        if (context != null) {
+            for (key in BluetoothAddressPolicy.SETTINGS_KEYS) {
+                settingsValue(context, key)?.let { raw += it to "设置 $key" }
+            }
+        }
+        adapterAddress()?.let { raw += it to "蓝牙适配器接口" }
+
+        // 按「整理后的地址」分组：能整理成标准写法的归到一起，整理不了的按原值分组。
+        val grouped = LinkedHashMap<String, MutableList<String>>()
+        val normalizedOf = HashMap<String, String?>()
+        for ((value, source) in raw) {
+            val normalized = BluetoothAddressPolicy.normalize(value)
+            val key = normalized ?: value.trim()
+            normalizedOf[key] = normalized
+            grouped.getOrPut(key) { ArrayList() } += source
+        }
+        return grouped.map { (key, sources) ->
+            val normalized = normalizedOf[key]
+            BluetoothAddressCandidate(
+                address = normalized ?: key,
+                source = sources.joinToString("、"),
+                usable = normalized != null,
+            )
+        }
+    }
+
+    /** 读一个系统属性，读不到或没有这个属性返回 null。 */
+    @SuppressLint("PrivateApi")
     private fun systemProperty(key: String): String? = try {
         val get = Class.forName("android.os.SystemProperties").getMethod("get", String::class.java)
         (get.invoke(null, key) as? String)?.takeIf { it.isNotBlank() }

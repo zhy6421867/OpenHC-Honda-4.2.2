@@ -15,6 +15,12 @@ object CdcNcm {
     const val GET_NTB_PARAMETERS = 0x80
     const val SET_NTB_INPUT_SIZE = 0x86
 
+    internal const val FUNCTIONAL_DESCRIPTOR_SUBTYPE = 0x1A
+    internal const val CAP_ETHERNET_PACKET_FILTER = 0x01
+    internal const val SET_ETHERNET_PACKET_FILTER = 0x43
+    // 接收定向、广播及组播帧（不是混杂模式）。ARP 请求等依赖广播。
+    internal const val DEFAULT_ETHERNET_PACKET_FILTER = 0x04 or 0x08 or 0x02
+
     /** GET_NTB_PARAMETERS 应答的长度。 */
     const val NTB_PARAMETERS_LENGTH = 28
 

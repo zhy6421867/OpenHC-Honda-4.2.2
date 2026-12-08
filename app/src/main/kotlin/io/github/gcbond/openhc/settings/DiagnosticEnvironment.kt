@@ -8,10 +8,14 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import androidx.core.content.ContextCompat
 import io.github.gcbond.openhc.platform.usb.UsbDescriber
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /** 只观察车机系统通知；即使本次有线会话已销毁，同一进程仍可记录 USB 重新出现。 */
 internal object DiagnosticEnvironment {
     private const val TAG = "OpenHC-Env"
+    private val usbGeneration = MutableStateFlow(0L)
+    val usbChanges = usbGeneration.asStateFlow()
 
     fun register(context: Context) {
         val filter = IntentFilter().apply {
@@ -49,6 +53,8 @@ internal object DiagnosticEnvironment {
     }
 
     private fun usbEvent(event: String, intent: Intent) {
+        // Notify the home UI even if diagnostic logging is disabled. Consumers re-enumerate USB.
+        usbGeneration.value += 1
         val detail = try {
             @Suppress("DEPRECATION")
             val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)

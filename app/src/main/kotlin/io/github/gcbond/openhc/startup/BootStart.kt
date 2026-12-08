@@ -4,13 +4,20 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import android.util.Log
+import io.github.gcbond.openhc.settings.AppLog
 import androidx.core.content.edit
 import androidx.core.net.toUri
 import io.github.gcbond.openhc.MainActivity
+import io.github.gcbond.openhc.connection.UsbAutoConnect
+import io.github.gcbond.openhc.platform.usb.PhoneUsbMode
+import io.github.gcbond.openhc.platform.usb.UsbDescriber
+import io.github.gcbond.openhc.settings.WirelessPreferences
+import io.github.gcbond.openhc.wireless.WirelessPermissionCheck
+import io.github.gcbond.openhc.wireless.WirelessPermissions
 
 /**
  * 设置「开机自动打开 OpenHC」（默认关）的安卓接线。开关的状态就是开机广播接收器的启用状态，不另存：
@@ -40,9 +47,9 @@ internal object BootStart {
         }
         try {
             context.packageManager.setComponentEnabledSetting(receiver(context), state, PackageManager.DONT_KILL_APP)
-            Log.i(TAG, "开机自动打开：${if (enabled) "开" else "关"}")
+            AppLog.i(TAG, "开机自动打开：${if (enabled) "开" else "关"}")
         } catch (e: RuntimeException) {
-            Log.e(TAG, "切换开机广播接收器失败", e)
+            AppLog.e(TAG, "切换开机广播接收器失败", e)
         }
     }
 
@@ -66,11 +73,41 @@ internal object BootStart {
 
     fun setSilent(context: Context, silent: Boolean) {
         prefs(context).edit { putBoolean(KEY_SILENT, silent) }
-        Log.i(TAG, "开机静默连接：${if (silent) "开" else "关"}")
+        AppLog.i(TAG, "开机静默连接：${if (silent) "开" else "关"}")
     }
 
     /** 开机静默连接真的起作用：开机自动打开也开着（开机广播接收器启用着）。 */
     fun silentEffective(context: Context): Boolean = isSilent(context) && isEnabled(context)
+
+    /** 无线等回连要的运行时权限都有（开始无线连接必须的，加上发 BLE 广播的）。 */
+    fun wirelessPermissionsGranted(context: Context): Boolean {
+        val sdk = Build.VERSION.SDK_INT
+        val granted = { permission: String -> WirelessPermissionCheck.granted(context, permission) }
+        return WirelessPermissions.missing(sdk, granted).isEmpty() && WirelessPermissions.advertise(sdk).all(granted)
+    }
+
+    /** 开机打开界面以后要不要进入等插线，见 [BootStartPolicy.waitForCable]。 */
+    fun waitForCable(context: Context): Boolean = BootStartPolicy.waitForCable(
+        phonePlugged = phonePlugged(context),
+        usbAutoConnect = UsbAutoConnect.isEnabled(context),
+        wirelessWanted = wirelessWanted(context),
+    )
+
+    /** 开机后无线要不要自动连手机（只看设置）。 */
+    fun wirelessWanted(context: Context): Boolean {
+        val wireless = WirelessPreferences(context)
+        return BootStartPolicy.wirelessWanted(wireless.wiredOnly, wireless.connectOnBluetooth)
+    }
+
+    /** 车机上插着能走有线的华为 / 荣耀手机（普通状态，或开着 USB 调试、等用户关掉）。 */
+    fun phonePlugged(context: Context): Boolean {
+        val usb = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return false
+        return try {
+            usb.deviceList.values.any { UsbDescriber.phoneMode(it) in PLUGGED_MODES }
+        } catch (e: RuntimeException) {
+            false
+        }
+    }
 
     /** 有悬浮窗权限（安卓 10 起开机时打开界面要它）。安卓 6.0 以前没有这个接口，按没有算（那时也不需要它）。 */
     fun canDrawOverlays(context: Context): Boolean = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
@@ -92,7 +129,7 @@ internal object BootStart {
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
 
     /**
-     * 比亚迪车机的「选择禁止后台启动项」对话框：开关开着的应用收不到开机广播，
+     * 比亚迪车机的「选择禁止后台启动项」对话框：开关开着的应用收不到开机广播、蓝牙连上的广播（没在运行时），
      * 车主要把本应用的开关关掉才放行；比亚迪每次更新安装应用都会把它重新打开。没有这个对话框的车机返回 null。
      */
     fun bydAutostartIntent(context: Context): Intent? {
@@ -136,6 +173,7 @@ internal object BootStart {
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
 
+    private val PLUGGED_MODES = setOf(PhoneUsbMode.NORMAL, PhoneUsbMode.USB_DEBUGGING)
     private const val PREFS_FILE = "openhc-boot"
     private const val KEY_LAST_BOOT = "last_boot"
     private const val KEY_SILENT = "silent_connect"

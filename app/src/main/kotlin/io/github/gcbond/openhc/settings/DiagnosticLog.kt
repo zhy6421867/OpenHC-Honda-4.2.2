@@ -15,7 +15,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /** 关键连接事件同时进 logcat 和应用私有日志；导出时只复制一份快照。 */
-internal object DiagnosticLog {
+object DiagnosticLog {
     const val TAG = "OpenHC-Diag"
     private const val FILE_NAME = "openhc-diagnostic.log"
     private const val QUEUE_LIMIT = 256
@@ -31,8 +31,25 @@ internal object DiagnosticLog {
     private var sequence = 0L
     private var dropped = 0
     @Volatile private var configuredLocation: String? = null
+    @Volatile private var enabled = true
+    @Volatile private var version = ""
+
+    fun setVersion(name: String, code: Int) { version = "v$name($code) " }
+    fun versionPrefix(): String = version
+    fun setEnabled(value: Boolean) { enabled = value }
+    fun isEnabled(): Boolean = enabled
+    fun file(): File? = configuredLocation?.let(::File)
+    fun read(): String = snapshot().let { it.problem?.let { problem -> "$problem\n${it.content}" } ?: it.content }
+    fun append(tag: String, message: String) { if (enabled) enqueue(tag, message) }
+    fun appendAlways(tag: String, message: String) {
+        message.chunked(MAX_TEXT).forEach { enqueue(tag, it) }
+    }
+
+    /** 闪退前等待已排队内容写完，不能只排队后就交还系统结束进程。 */
+    fun flush() { readOnWriter(Unit) { drain() } }
 
     fun init(context: Context) {
+        enabled = AppSettings(context).diagnosticLogEnabled
         val file = try {
             context.applicationContext.filesDir?.let { File(it, FILE_NAME) }
         } catch (_: RuntimeException) {
@@ -42,7 +59,7 @@ internal object DiagnosticLog {
         writer.execute { store.init(file) }
     }
 
-    fun location(): String? = configuredLocation
+    fun location(): String = configuredLocation ?: "日志目录不可用"
 
     fun refreshWallTimeZone() = synchronized(queueLock) {
         timeFormat.timeZone = TimeZone.getDefault()
@@ -52,7 +69,13 @@ internal object DiagnosticLog {
         "openhc-diagnostic-${SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())}.log"
 
     fun log(tag: String, message: String) {
-        val singleLine = message.take(MAX_TEXT).replace('\n', ' ').replace('\r', ' ') +
+        if (!enabled) return
+        enqueue(tag, message)
+        Log.i(tag, version + message.take(MAX_TEXT))
+    }
+
+    private fun enqueue(tag: String, message: String) {
+        val singleLine = version + message.take(MAX_TEXT).replace('\n', ' ').replace('\r', ' ') +
             if (message.length > MAX_TEXT) "…" else ""
         synchronized(queueLock) {
             val wall = Date()
@@ -67,7 +90,6 @@ internal object DiagnosticLog {
                 writer.execute { drain(writerTask = true) }
             }
         }
-        Log.i(tag, singleLine)
     }
 
     private fun takePending(writerTask: Boolean): List<String> = synchronized(queueLock) {
@@ -102,14 +124,14 @@ internal object DiagnosticLog {
     }
 
     // 导出前把已排队的事件纳入快照，避免故障发生后立刻导出漏掉收尾。
-    fun snapshot(): DiagnosticLogStore.Snapshot = readOnWriter(
+    internal fun snapshot(): DiagnosticLogStore.Snapshot = readOnWriter(
         DiagnosticLogStore.Snapshot("", "日志存储暂未响应，请稍后重试"),
     ) {
         drain()
         store.snapshot()
     }
 
-    fun clear(): DiagnosticLogStore.ClearResult = readOnWriter(
+    internal fun clear(): DiagnosticLogStore.ClearResult = readOnWriter(
         DiagnosticLogStore.ClearResult.Failed("日志存储暂未响应，请稍后重试"),
     ) {
         drain()

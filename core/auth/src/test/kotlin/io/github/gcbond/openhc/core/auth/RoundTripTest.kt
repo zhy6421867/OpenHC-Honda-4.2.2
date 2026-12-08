@@ -107,6 +107,24 @@ class RoundTripTest {
     }
 
     @Test
+    fun trustedReconnectRefusesOrphanedPeerWithoutGeneratingNewLocalKey() {
+        val paired = InMemoryTrustStore()
+        val phoneStore = TestPhone.Store()
+        pair(paired, phoneStore)
+        val orphaned = InMemoryTrustStore(TrustStoreSnapshot(emptyList(), paired.snapshot().peers))
+        val noRandom = object : SecureRandom() {
+            override fun nextBytes(bytes: ByteArray) = error("免码认证缺失本机密钥时不可生成新身份")
+        }
+        val car = KotlinAccessoryAuthenticator(carConfig(pin = null), orphaned, noRandom)
+        assertFalse(car.peerTrusted)
+        val phone = TestPhone(Synthetic.SERVICE, Synthetic.PHONE_ID, Synthetic.CAR_ID, null, random, phoneStore)
+        val actions = car.onMessage(phone.startSts())
+        assertEquals(HcError.SERVICE_CONFIRM_ERROR,
+            assertIs<AuthFailure.Local>(assertIs<AccessoryAction.Failed>(actions.last()).failure).error)
+        assertTrue(orphaned.snapshot().identities.isEmpty())
+    }
+
+    @Test
     fun pinPairingRefusedWithoutPin() {
         val store = InMemoryTrustStore()
         val phoneStore = TestPhone.Store()

@@ -4,6 +4,8 @@ import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class UsbRawDescriptorsTest {
     private fun bytes(vararg values: Int) = values.map { it.toByte() }.toByteArray()
@@ -42,6 +44,20 @@ class UsbRawDescriptorsTest {
     @Test fun matchesByEndpointIdentityNotDescriptorOrdering() {
         val reordered = device.copy(interfaces = listOf(device.interfaces[2], device.interfaces[0], device.interfaces[1]))
         assertEquals(listOf(1, 0, 0), UsbRawDescriptors.resolve(reordered, descriptors()).interfaces.map { it.alternateSetting })
+    }
+
+    @Test fun onlyAcceptsPacketFilterCapabilityFromNcmControlFunctionalDescriptor() {
+        fun resolve(controlDescriptor: ByteArray): UsbDeviceDescription = UsbRawDescriptors.resolve(device, configuration(
+            iface(3, 0, 1, 2), controlDescriptor, endpoint(0x83, 3, 16),
+            iface(7, 0, 0, 10), bytes(6, 0x24, 0x1a, 0, 1, 1),
+            iface(7, 1, 2, 10), endpoint(0x81, 2, 512), endpoint(0x02, 2, 512),
+        ))
+        val supported = resolve(bytes(6, 0x24, 0x1a, 0, 1, 0x03))
+        assertTrue(supported.interfaces.first().ncmPacketFilter)
+        assertFalse(supported.interfaces[1].ncmPacketFilter)
+        assertFalse(resolve(bytes(6, 0x24, 0x1a, 0, 1, 0x02)).interfaces.first().ncmPacketFilter)
+        assertFalse(resolve(bytes(5, 0x24, 0x1a, 0, 1)).interfaces.first().ncmPacketFilter)
+        assertFalse(resolve(bytes(6, 0x24, 0x1b, 0, 1, 1)).interfaces.first().ncmPacketFilter)
     }
 
     @Test fun doesNotMergeDifferentUsbConfigurations() {

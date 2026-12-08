@@ -14,7 +14,7 @@ import io.github.gcbond.openhc.core.common.identity.AuthServiceIdentity
  * 实现不做任何 I/O，不开线程，也不持有连接。
  */
 interface AccessoryAuthenticator {
-    /** 是否同时持有已配对的车机密钥与这台手机的信任记录。创建时确定。 */
+    /** 本机是否已有这台手机的长期信任记录（决定能否免码回连）。创建时确定。 */
     val peerTrusted: Boolean
 
     /** 是否已经得出结果（成功或失败）。 */
@@ -117,12 +117,12 @@ sealed class AuthFailure {
         override fun toString(): String = "Peer($errorCode)"
     }
 
-    /** 手机要求免码回连，但车机或手机的配对凭据缺失。 */
+    /** 手机要求免码回连，但本机没有它的长期信任记录。 */
     object NotTrusted : AuthFailure() {
         override fun toString(): String = "NotTrusted"
     }
 
-    /** 有线会话收到的握手没有声明 `usb_connection=true`。 */
+    /** 握手声明的连接方式（`usb_connection`）和本会话的配置不一致：有线会话收到无线握手，或反过来。 */
     object UnsupportedConnection : AuthFailure() {
         override fun toString(): String = "UnsupportedConnection"
     }

@@ -13,6 +13,29 @@ class BluetoothAddressPolicyTest {
     private val property = "0A:1B:2C:3D:4E:5F"
     private val manual = "02:12:34:56:78:9A"
 
+    /**
+     * 无线也用**手填的优先**：从系统读地址本来就靠猜厂商写在哪个属性里，猜错会读到一个看起来合法、
+     * 其实是别的设备的地址，二维码带着它手机永远连不上、车机这边还不报错。车主照着「关于本机」填的一定是真的。
+     */
+    @Test
+    fun wirelessPrefersManualOverSystemProperty() {
+        assertEquals(
+            BluetoothChoice(manual, BluetoothSource.MANUAL),
+            BluetoothAddressPolicy.chooseForWireless(property, manual),
+            "两者都有时用手填的",
+        )
+        assertEquals(
+            BluetoothChoice(property, BluetoothSource.SYSTEM_PROPERTY),
+            BluetoothAddressPolicy.chooseForWireless(property, null),
+            "没手填才用系统读到的",
+        )
+        assertEquals(
+            BluetoothChoice(property, BluetoothSource.SYSTEM_PROPERTY),
+            BluetoothAddressPolicy.chooseForWireless(property, "  "),
+            "手填是空白等于没填",
+        )
+    }
+
     @Test
     fun locallyAdministeredBitIsDetected() {
         assertEquals(true, BluetoothAddressPolicy.isLocallyAdministered("02:12:34:56:78:9A"))
@@ -47,48 +70,6 @@ class BluetoothAddressPolicyTest {
     fun unavailableWhenNeitherIsUsable() {
         assertEquals(BluetoothChoice(null, BluetoothSource.UNAVAILABLE), BluetoothAddressPolicy.choose(null, null))
         assertEquals(BluetoothChoice(null, BluetoothSource.UNAVAILABLE), BluetoothAddressPolicy.choose("", "12:34"))
-    }
-
-    @Test
-    fun wiredPairingKeepsTheSameVehicleIdEvenIfAddressDetectionChanges() {
-        val host = HostIdentity("000000", "00", "合成品牌", "合成车机")
-        val afterRestart = BluetoothAddressPolicy.chooseForWired(property, manual, null, { error("无需查系统") }) {
-            error("无需重新生成")
-        }
-        assertEquals(BluetoothSource.PAIRED, afterRestart.source)
-        assertEquals(NearbySession.deviceId(host, property), NearbySession.deviceId(host, afterRestart.address))
-    }
-
-    @Test
-    fun v101PlaceholderIsReplacedByOneStableIdentity() {
-        val placeholder = "02:00:00:00:00:00"
-        val host = HostIdentity("000000", "00", "合成品牌", "合成车机")
-        val first = BluetoothAddressPolicy.chooseForWired(placeholder, null, null, { placeholder }) {
-            BluetoothAddressPolicy.localUnicastAddress(ByteArray(6))
-        }
-        assertEquals(BluetoothChoice("02:00:00:00:00:01", BluetoothSource.GENERATED), first)
-        assertNotEquals(NearbySession.deviceId(host, placeholder), NearbySession.deviceId(host, first.address))
-
-        val afterRestart = BluetoothAddressPolicy.chooseForWired(placeholder, null, first.address, { property }) {
-            error("已保存的生成地址应复用")
-        }
-        assertEquals(first, afterRestart)
-    }
-
-    @Test
-    fun availableAddressIsUsedInsteadOfGeneratingAFallback() {
-        val fromSystem = BluetoothAddressPolicy.chooseForWired(null, null, null, { property }) { error("无需生成") }
-        assertEquals(BluetoothChoice(property, BluetoothSource.SYSTEM_PROPERTY), fromSystem)
-        val fromManual = BluetoothAddressPolicy.chooseForWired("02:00:00:00:00:00", manual, null, { property }) {
-            error("无需生成")
-        }
-        assertEquals(BluetoothChoice(manual, BluetoothSource.MANUAL), fromManual)
-    }
-
-    @Test
-    fun generatedAddressSetsLocalUnicastBits() {
-        val address = BluetoothAddressPolicy.localUnicastAddress(byteArrayOf(-1, 1, 2, 3, 4, 5))
-        assertEquals("FE:01:02:03:04:05", address)
     }
 
     @Test

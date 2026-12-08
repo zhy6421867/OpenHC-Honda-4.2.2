@@ -5,22 +5,28 @@ import android.content.Context
 import android.graphics.Rect
 import android.view.View
 
-/** 声明的画布与投屏窗口保持同一比例。非全屏时用可见窗口，给原车状态栏和导航栏留位。 */
+/**
+ * 投屏画面区域：「全屏显示」开时是整块屏幕；关时保留系统底部导航栏，画面让出它的位置（比如车机装了常驻
+ * 悬浮底栏，全屏时会被它挡住）。声明给手机的屏幕尺寸必须和画面区域一致，手机才按它编码、不拉伸。
+ */
 internal object DisplayArea {
-    /** 每次连接开始时固定；中途修改设置在下次握手时生效。 */
+    /**
+     * 这次连接开始时用的全屏设置。投屏页按它藏栏，保证画面区域和这次声明给手机的尺寸一致：
+     * 连接中途改设置不影响本次（手机中途不理会尺寸变化）。
+     */
     @Volatile
     var activeFullScreen: Boolean = true
 
-    private data class VisibleArea(val screenWidth: Int, val screenHeight: Int, val width: Int, val height: Int)
-
+    /** 非全屏窗口的实测区域，以及测量时的物理屏幕尺寸。 */
     @Volatile
     private var visibleArea: VisibleArea? = null
 
-    private val frame = Rect()
+    private data class VisibleArea(val screenWidth: Int, val screenHeight: Int, val width: Int, val height: Int)
 
-    /** 在首页窗口具有焦点且布局完成时调用，避免把全屏、授权框和键盘的尺寸记录为原车区域。 */
+    /** v104：实际测量非全屏窗口，避免原车状态栏或导航栏遮挡。仅在首页有焦点且无键盘时调用。 */
     fun measureVisibleArea(context: Context, root: View) {
         if (root.width <= 0 || root.height <= 0) return
+        val frame = Rect()
         root.getWindowVisibleDisplayFrame(frame)
         val width = minOf(root.width, frame.width())
         val height = minOf(root.height, frame.height())
@@ -29,6 +35,7 @@ internal object DisplayArea {
         visibleArea = VisibleArea(screen.width, screen.height, width, height)
     }
 
+    /** 全屏时声明整屏；非全屏时声明实际窗口区域，宽高均对齐到偶数。 */
     fun screenFor(context: Context, fullScreen: Boolean): ScreenSpec {
         val screen = DeviceInfo.screen(context)
         if (fullScreen) return screen
@@ -39,7 +46,7 @@ internal object DisplayArea {
         return screen.copy(width = width, height = height)
     }
 
-    // 后台静默连接时还没有窗口，先按系统的状态栏资源预留；打开过首页后改用实际尺寸。
+    /** 静默连接还没创建窗口时，至少按系统状态栏资源预留高度。 */
     @SuppressLint("DiscouragedApi", "InternalInsetResource")
     private fun statusBarHeight(context: Context): Int {
         val id = context.resources.getIdentifier("status_bar_height", "dimen", "android")

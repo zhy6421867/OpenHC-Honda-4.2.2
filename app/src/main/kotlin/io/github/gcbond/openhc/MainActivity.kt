@@ -1,5 +1,9 @@
 package io.github.gcbond.openhc
 
+import android.os.Handler
+import android.os.Looper
+import io.github.gcbond.openhc.settings.DiagnosticEnvironment
+import io.github.gcbond.openhc.settings.DiagnosticLog
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
@@ -9,7 +13,6 @@ import android.content.pm.PackageManager
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
-import android.util.Log
 import android.view.KeyEvent
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -17,25 +20,33 @@ import android.widget.TextView
 import android.widget.Toast
 import io.github.gcbond.openhc.audio.MicPermission
 import io.github.gcbond.openhc.connection.ConnectionController
-import io.github.gcbond.openhc.connection.DisplayArea
+import io.github.gcbond.openhc.connection.DeviceInfo
 import io.github.gcbond.openhc.connection.Notice
 import io.github.gcbond.openhc.connection.Phase
+import io.github.gcbond.openhc.core.hisight.HiSightInput
+import io.github.gcbond.openhc.platform.compat.DiagLog
 import io.github.gcbond.openhc.platform.net.VpnConsent
 import io.github.gcbond.openhc.projection.ProjectionView
-import io.github.gcbond.openhc.projection.SystemBars
 import io.github.gcbond.openhc.settings.AppSettings
 import io.github.gcbond.openhc.settings.AudioPreferences
 import io.github.gcbond.openhc.settings.ClarityPreferences
-import io.github.gcbond.openhc.settings.DiagnosticLog
 import io.github.gcbond.openhc.settings.LogExport
 import io.github.gcbond.openhc.settings.MediaKeyPreferences
 import io.github.gcbond.openhc.settings.PendingSetting
 import io.github.gcbond.openhc.settings.ReconnectReminder
+import io.github.gcbond.openhc.settings.WirelessPreferences
+import io.github.gcbond.openhc.settings.WiredNetworkMode
+import io.github.gcbond.openhc.settings.WiredNetworkPreferences
 import io.github.gcbond.openhc.startup.BootStart
 import io.github.gcbond.openhc.startup.BootStartPolicy
 import io.github.gcbond.openhc.ui.HomeActions
 import io.github.gcbond.openhc.ui.HomeView
 import io.github.gcbond.openhc.ui.SettingsView
+import io.github.gcbond.openhc.ui.WirelessActions
+import io.github.gcbond.openhc.wireless.PhoneLabel
+import io.github.gcbond.openhc.wireless.WirelessController
+import io.github.gcbond.openhc.wireless.WirelessPhase
+import io.github.gcbond.openhc.wireless.WirelessStartFlow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -67,22 +78,45 @@ class MainActivity : Activity() {
     private var settingsOnEntry: Map<PendingSetting, String>? = null
 
     private val controller: ConnectionController get() = (application as OpenHcApp).connection
+    private val wireless: WirelessController get() = (application as OpenHcApp).wireless
 
+    private lateinit var wirelessStart: WirelessStartFlow
 
     private lateinit var root: FrameLayout
     private var homeView: HomeView? = null
     private var settingsView: SettingsView? = null
-    private var projectionView: ProjectionView? = null
-    private var projectionFrame: FrameLayout? = null
-    private var projectionMessage: TextView? = null
+    /** Stable for the entire visit to the projection screen: state emissions must not destroy its Surface. */
+    private class ProjectionPage(val frame: FrameLayout, val view: ProjectionView, val message: TextView)
+    private var projectionPage: ProjectionPage? = null
 
     private var screen = Screen.HOME
-    private var loggedScreen: Screen? = null
+    private var projectionWireless = false
     private var autoShownAttempt = 0
+    private var autoShownWireless = 0
 
     private lateinit var identity: IdentityLoader.Result
     private var scope: CoroutineScope? = null
     private var job: Job? = null
+    private var foreground = false
+    private var lastHomeUsbPresence: Boolean? = null
+    private val usbRefreshHandler = Handler(Looper.getMainLooper())
+    private val refreshUsb = object : Runnable {
+        override fun run() {
+            if (!foreground) return
+            refreshUsbCard()
+            // Old ROMs can deliver ATTACHED before their device list is updated, or omit the broadcast.
+            usbRefreshHandler.postDelayed(this, 500L)
+        }
+    }
+
+    private fun refreshUsbCard() {
+        if (!foreground || screen != Screen.HOME || controller.state.value.phase != Phase.IDLE) return
+        val present = controller.phonePlugged()
+        if (present != lastHomeUsbPresence) {
+            DiagnosticLog.log("OpenHC-App", "home_usb_phone_present=$present")
+            renderCurrent()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -90,22 +124,19 @@ class MainActivity : Activity() {
         // 深浅色：设置里存着的那套（默认深色），页面重画时才读 Palette。
         io.github.gcbond.openhc.ui.Palette.dark = settings.darkTheme
         identity = IdentityLoader.load(this)
+        wirelessStart = WirelessStartFlow(this) { wireless }
 
         root = FrameLayout(this).apply { setBackgroundColor(io.github.gcbond.openhc.ui.Palette.Background) }
         setContentView(root)
-        SystemBars.show(window, root)
-        root.viewTreeObserver.addOnGlobalLayoutListener {
-            if (screen == Screen.HOME && hasWindowFocus()) DisplayArea.measureVisibleArea(this, root)
-        }
+        io.github.gcbond.openhc.projection.SystemBars.show(window, root)
 
-        logUi("activity_created restored=${savedInstanceState != null}")
         if (savedInstanceState == null) handleLaunch(intent)
         observe()
     }
 
     /**
-     * 订阅有线连接、解码器和触摸重置计数。
-     * 每次变化都重画当前页面：页面结构简单，整体重建比做增量更新可靠，也不会有漏更新。
+     * 订阅三份状态（有线、无线、各自的解码器与触摸重置计数）。
+     * 首页、设置页可重画；投屏页只更新现有视图，不能因状态变化重建 Surface。
      */
     private fun observe() {
         val j = Job()
@@ -113,39 +144,50 @@ class MainActivity : Activity() {
         val s = CoroutineScope(Dispatchers.Main + j)
         scope = s
         s.launch { controller.state.collect { renderCurrent() } }
+        s.launch { DiagnosticEnvironment.usbChanges.collect { refreshUsbCard() } }
+        s.launch { wireless.state.collect { renderCurrent() } }
         s.launch { controller.decoder.collect { renderCurrent() } }
+        s.launch { wireless.decoder.collect { renderCurrent() } }
         s.launch { controller.touchResets.collect { renderCurrent() } }
+        s.launch { wireless.touchResets.collect { renderCurrent() } }
         renderCurrent()
     }
 
     override fun onDestroy() {
-        logUi("activity_destroy finishing=$isFinishing")
+        usbRefreshHandler.removeCallbacks(refreshUsb)
         job?.cancel()
-        projectionView?.attachDecoder(null)
+        projectionPage?.view?.attachDecoder(null)
         super.onDestroy()
     }
 
     /**
      * 决定现在显示哪一页。
      *
-     * 自动切投屏：进入投屏就切到投屏页；用户按返回回首页后，同一次连接不再强拉回去（用 attempt 记）。
+     * 自动切投屏：任何一边进入投屏就切到投屏页；用户按返回回首页后，同一次连接不再强拉回去（用 attempt 记）。
      * 投屏结束回首页；要输连接码时也从设置页回首页。
      */
     private fun renderCurrent() {
         val wired = controller.state.value
-        if (wired.phase == Phase.PROJECTING && autoShownAttempt != wired.attempt) {
-            autoShownAttempt = wired.attempt
+        val w = wireless.state.value
+
+        if (w.phase == WirelessPhase.PROJECTING && autoShownWireless != w.attempt) {
+            autoShownWireless = w.attempt
+            projectionWireless = true
             screen = Screen.PROJECTION
         }
-        if (screen == Screen.PROJECTION && wired.phase != Phase.PROJECTING) screen = Screen.HOME
-        if (wired.phase == Phase.PAIRING && screen == Screen.SETTINGS) screen = Screen.HOME
-        if (loggedScreen != screen) {
-            logUi("page_change from=$loggedScreen")
-            loggedScreen = screen
+        if (wired.phase == Phase.PROJECTING && autoShownAttempt != wired.attempt) {
+            autoShownAttempt = wired.attempt
+            projectionWireless = false
+            screen = Screen.PROJECTION
         }
+        if (screen == Screen.PROJECTION) {
+            val still = if (projectionWireless) w.phase == WirelessPhase.PROJECTING else wired.phase == Phase.PROJECTING
+            if (!still) screen = Screen.HOME
+        }
+        if (wired.phase == Phase.PAIRING && screen == Screen.SETTINGS) screen = Screen.HOME
 
         when (screen) {
-            Screen.HOME -> showHome(wired)
+            Screen.HOME -> showHome(wired, w)
             Screen.SETTINGS -> showSettings()
             Screen.PROJECTION -> showProjection()
         }
@@ -153,11 +195,15 @@ class MainActivity : Activity() {
 
     private fun showHome(
         wired: io.github.gcbond.openhc.connection.ConnectionUiState,
+        w: io.github.gcbond.openhc.wireless.WirelessUiState,
     ) {
         detachProjection()
         val view = homeView ?: HomeView(this).also { homeView = it }
+        val phonePlugged = controller.phonePlugged()
+        lastHomeUsbPresence = phonePlugged
         view.render(
             wired = wired,
+            wireless = w,
             identity = identity,
             actions = HomeActions(
                 onStart = { requestStart(StartKind.START) },
@@ -165,11 +211,36 @@ class MainActivity : Activity() {
                 onRetryNow = { controller.retryNow() },
                 onGrantVpn = { requestStart(StartKind.START) },
                 onResetTrustStore = { controller.resetTrustStoreAndStart() },
-                phonePlugged = { controller.phonePlugged() },
+                phonePlugged = { phonePlugged },
+            ),
+            wirelessActions = WirelessActions(
+                onStart = { wirelessStart.start() },
+                onStop = { wireless.stop() },
+                onShowProjection = {
+                    if (w.phase == WirelessPhase.PROJECTING) {
+                        projectionWireless = true
+                        screen = Screen.PROJECTION
+                        renderCurrent()
+                    }
+                },
+                onOpenSettings = ::openSettings,
+                onOpenAppSettings = { wirelessStart.openAppSettings() },
+                onOpenWriteSettings = { wirelessStart.openWriteSettings() },
+                onEnableBluetooth = { wirelessStart.requestEnableBluetooth() },
+                onResetTrustStore = { wireless.resetTrustStoreAndStart() },
+                // 首页扫码卡片右上角的快捷切换：改设置（车机自带热点是车主配的，切过去就当没选它）再重画。
+                onSwitchWirelessMode = { direct ->
+                    val prefs = io.github.gcbond.openhc.settings.WirelessPreferences(this)
+                    prefs.wifiDirect = direct
+                    prefs.carHotspot = false
+                    renderCurrent()
+                },
+                // 首页「快速回连」：和设置页「让车机连这台手机」同一个动作，只是不用手选——直接拨上次连成功的那台。
+                onQuickConnect = { quickConnect() },
             ),
             onShowProjection = {
                 if (wired.phase == Phase.PROJECTING) {
-                    logUi("user_open_projection")
+                    projectionWireless = false
                     screen = Screen.PROJECTION
                     renderCurrent()
                 }
@@ -186,8 +257,23 @@ class MainActivity : Activity() {
         renderCurrent()
     }
 
-    /** 打开设置页：先记下「下次连接才生效」各项此刻的值，回来时对比。 */
-    private fun openSettings() {
+    /**
+     * 首页「快速回连」：和设置页「让车机连这台手机」走同一套（[WirelessStartFlow.reconnect]），
+     * 区别只是不用车主手选——直接拨上次连成功的那台手机。
+     *
+     * 还没连成功过任何手机时不拨：先提示用「开始连接」扫码连一次，之后这个按钮就有目标了。
+     */
+    private fun quickConnect() {
+        val last = WirelessPreferences(this).lastPhone
+        if (last == null) {
+            Toast.makeText(this, R.string.home_quick_connect_none, Toast.LENGTH_LONG).show()
+            return
+        }
+        Toast.makeText(this, getString(R.string.home_quick_connect_toast, PhoneLabel.of(this, last)), Toast.LENGTH_LONG).show()
+        wirelessStart.reconnect(last, "首页快速回连")
+    }
+
+    /** 打开设置页：先记下「下次连接才生效」各项此刻的值，回来时对比。 */    private fun openSettings() {
         settingsOnEntry = pendingSettingsSnapshot()
         screen = Screen.SETTINGS
         renderCurrent()
@@ -200,22 +286,26 @@ class MainActivity : Activity() {
     private fun closeSettings() {
         val before = settingsOnEntry
         settingsOnEntry = null
+        wireless.onSettingsClosed()
         screen = Screen.HOME
         renderCurrent()
         if (before == null) return
         val app = application as OpenHcApp
         val wired = app.connection.state.value
+        val w = app.wireless.state.value
         val changed = ReconnectReminder.changed(
             before,
             pendingSettingsSnapshot(),
             wiredActive = ReconnectReminder.wiredUsesOldSettings(wired.phase),
+            wirelessActive = ReconnectReminder.wirelessUsesOldSettings(w.phase),
         )
-        if (changed.isNotEmpty()) showReconnectReminder(changed, wired.phase == Phase.PROJECTING)
+        if (changed.isNotEmpty()) showReconnectReminder(changed, w.phase == WirelessPhase.PROJECTING)
     }
 
     /** 「下次连接才生效」各项的当前值。键和设置页上显示的名字对得上。 */
     private fun pendingSettingsSnapshot(): Map<PendingSetting, String> {
         val audio = AudioPreferences(this)
+        val wirelessPrefs = WirelessPreferences(this)
         return PendingSetting.values().associateWith { key ->
             when (key) {
                 PendingSetting.FPS -> settings.fps.toString()
@@ -223,10 +313,15 @@ class MainActivity : Activity() {
                 PendingSetting.CLARITY -> ClarityPreferences(this).clarity.name
                 PendingSetting.FULL_SCREEN -> settings.fullScreen.toString()
                 PendingSetting.MEDIA_KEYS -> MediaKeyPreferences(this).enabled.toString()
+                PendingSetting.BLUETOOTH_ADDRESS -> settings.manualBluetoothAddress.orEmpty()
                 PendingSetting.AUDIO_ENABLED -> audio.enabled.toString()
                 PendingSetting.AUDIO_DELAY -> audio.delayMillis.toString()
                 PendingSetting.NAVIGATION_STREAM -> audio.navigationStream.toString()
                 PendingSetting.MEDIA_STREAM -> audio.mediaStream.toString()
+                PendingSetting.WIRELESS_MODE -> wirelessPrefs.carHotspot.toString()
+                PendingSetting.CAR_HOTSPOT_NAME -> wirelessPrefs.carHotspotName
+                PendingSetting.CAR_HOTSPOT_PASSWORD -> wirelessPrefs.carHotspotPassword
+                PendingSetting.CAR_HOTSPOT_BAND -> wirelessPrefs.carHotspotFiveGhz.toString()
             }
         }
     }
@@ -238,10 +333,16 @@ class MainActivity : Activity() {
         PendingSetting.CLARITY -> R.string.settings_clarity
         PendingSetting.FULL_SCREEN -> R.string.settings_full_screen
         PendingSetting.MEDIA_KEYS -> R.string.settings_media_keys
+        PendingSetting.BLUETOOTH_ADDRESS -> R.string.settings_bt
         PendingSetting.AUDIO_ENABLED -> R.string.settings_audio_enabled
         PendingSetting.AUDIO_DELAY -> R.string.settings_audio_delay
         PendingSetting.NAVIGATION_STREAM -> R.string.settings_audio_navigation_stream
         PendingSetting.MEDIA_STREAM -> R.string.settings_audio_media_stream
+        // android4 分支没有 main 的三种无线方式，只有「车机自带热点」一个开关，名字用它的。
+        PendingSetting.WIRELESS_MODE -> R.string.settings_car_hotspot
+        PendingSetting.CAR_HOTSPOT_NAME -> R.string.settings_car_hotspot_name
+        PendingSetting.CAR_HOTSPOT_PASSWORD -> R.string.settings_car_hotspot_password
+        PendingSetting.CAR_HOTSPOT_BAND -> R.string.settings_car_hotspot_5g
     }
 
     /** 列出改了、但要重新连接才生效的项。 */
@@ -261,72 +362,85 @@ class MainActivity : Activity() {
         val view = settingsView ?: SettingsView(this).also { settingsView = it }
         view.render(
             settings = settings,
-            onBack = ::closeSettings,
+            systemBluetoothAddress = DeviceInfo.systemBluetoothAddress(this),
+            // 「自动读取」按钮：用户手动触发，把所有来源的候选值都列出来让车主挑。
+            onReadCandidates = { DeviceInfo.bluetoothAddressCandidates(this) },
+            // 设置页「让车机连这台手机」：先回首页（连接码、进度都在首页显示），再让车机主动拨这台手机。
+            onReconnectPhone = { address ->
+                screen = Screen.HOME
+                renderCurrent()
+                wirelessStart.reconnect(address)
+            },
+            onBack = {
+                wireless.onSettingsClosed()
+                screen = Screen.HOME
+                renderCurrent()
+            },
             onToggleTheme = ::applyTheme,
         )
         setContent(view)
     }
 
     private fun showProjection() {
-        val decoder = controller.decoder.value
-        val state = controller.state.value
-        val resets = controller.touchResets.value
+        val decoder = if (projectionWireless) wireless.decoder.value else controller.decoder.value
+        val state = if (projectionWireless) wireless.state.value.projection else controller.state.value
+        val resets = if (projectionWireless) wireless.touchResets.value else controller.touchResets.value
 
-        val view = projectionView ?: ProjectionView(this).also { projection ->
-            projectionView = projection
-            projection.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
-                if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
-                    io.github.gcbond.openhc.settings.DiagnosticLog.log(
-                        "OpenHC-Display",
-                        "投屏窗口 " + (right - left) + "x" + (bottom - top) + "；全屏=" + projection.fullScreen,
-                    )
-                }
-            }
-        }
-        view.diagnosticAttempt = state.attempt
-        view.fullScreen = DisplayArea.activeFullScreen
+        val page = projectionPage ?: createProjectionPage().also { projectionPage = it }
+        val view = page.view
+        view.diagnosticAttempt = if (projectionWireless) autoShownWireless else state.attempt
+        view.fullScreen = io.github.gcbond.openhc.connection.DisplayArea.activeFullScreen
         view.immersive = true
         view.setVideoSize(state.videoWidth, state.videoHeight)
-        view.onInput = controller::sendInput
+        view.onInput = { input: HiSightInput ->
+            if (projectionWireless) wireless.sendInput(input) else controller.sendInput(input)
+        }
         view.attachDecoder(decoder)
         // touchResets 变了就重置一次触摸状态（发送端报告触摸对不上时）。
-        if (view.tag != resets) {
-            view.tag = resets
+        val touchEpoch = Triple(projectionWireless, view.diagnosticAttempt, resets)
+        if (view.tag != touchEpoch) {
+            view.tag = touchEpoch
             view.resetTouches()
         }
 
-        val frame = projectionFrame ?: FrameLayout(this).apply {
-            setBackgroundColor(android.graphics.Color.BLACK)
-            addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-            val message = TextView(this@MainActivity).apply {
-                setTextColor(android.graphics.Color.WHITE)
-                textSize = 15f
-                setBackgroundColor(0xAA000000.toInt())
-                setPadding(dp(8), dp(6), dp(8), dp(6))
-            }
-            addView(message, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = dp(12)
-                topMargin = dp(12)
-            })
-            projectionMessage = message
-            projectionFrame = this
-        }
         val message = when {
             !state.firstFrame -> getString(R.string.projection_waiting_frame)
             state.decoderProblem != null -> getString(R.string.projection_decoder_problem, state.decoderProblem)
             else -> ""
         }
-        projectionMessage?.apply {
-            text = message
-            visibility = if (message.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+        if (page.message.text.toString() != message) page.message.text = message
+        val visibility = if (message.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+        if (page.message.visibility != visibility) page.message.visibility = visibility
+        setContent(page.frame) // Idempotent; only mounts on entry, never on decoder/statistics updates.
+    }
+
+    private fun createProjectionPage(): ProjectionPage {
+        val frame = FrameLayout(this).apply { setBackgroundColor(android.graphics.Color.BLACK) }
+        val view = ProjectionView(this)
+        frame.addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val message = TextView(this).apply {
+            setTextColor(android.graphics.Color.WHITE)
+            textSize = 15f
+            setBackgroundColor(0xAA000000.toInt())
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            visibility = android.view.View.GONE
         }
-        setContent(frame)
+        frame.addView(message, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = dp(12)
+            topMargin = dp(12)
+        })
+        return ProjectionPage(frame, view, message)
     }
 
     /** 换页时把投屏视图从窗口上摘下来（Surface 还给解码器前要先断开）。 */
     private fun detachProjection() {
-        projectionView?.attachDecoder(null)
-        if (projectionFrame?.parent === root) root.removeView(projectionFrame)
+        projectionPage?.let { page ->
+            page.view.attachDecoder(null)
+            root.removeView(page.frame)
+            projectionPage = null
+        }
+        io.github.gcbond.openhc.projection.SystemBars.show(window, root)
+        measureHomeWindow()
     }
 
     private fun setContent(view: android.view.View) {
@@ -337,56 +451,60 @@ class MainActivity : Activity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    private fun logUi(event: String) {
-        val state = controller.state.value
-        DiagnosticLog.log("OpenHC-UI", "[${state.attempt}] $event page=$screen phase=${state.phase} focus=${hasWindowFocus()}")
-    }
-
-    override fun onStart() {
-        super.onStart()
-        logUi("activity_start")
-    }
-
-    override fun onStop() {
-        logUi("activity_stop")
-        super.onStop()
-    }
-
-    override fun onUserLeaveHint() {
-        logUi("user_leave_hint")
-        super.onUserLeaveHint()
-    }
-
     override fun onResume() {
         super.onResume()
-        logUi("activity_resume")
+        foreground = true
+        usbRefreshHandler.removeCallbacks(refreshUsb)
+        usbRefreshHandler.post(refreshUsb)
         // 手机点「车机」图标暂停投屏时要回车机桌面，只在界面在前台时处理（见 CarHome）。
         io.github.gcbond.openhc.connection.CarHome.attach(this)
+        // v104：非全屏时按实际可见窗口声明画布，投屏、键盘和授权框期间不采样。
+        if (screen != Screen.PROJECTION) {
+            io.github.gcbond.openhc.projection.SystemBars.show(window, root)
+            measureHomeWindow()
+        }
+        wireless.onAppForeground()
+        // 正在等 USB 授权时被别的应用抢走前台，回来要补一次：授权其实给了就直接继续，没给就重新弹框。
+        // 必须排在 startIfPlugged 之前——它只在「没在连接」时才动手，等授权时是有连接的。
+        controller.onUiForeground()
         // 回到前台时手机插着、没在连接、也没在这次插入上点过停止：当作刚插上（插线优先）。
         // 还没同意过 VPN 授权时不自动弹授权框（拒绝后每次回到前台都会弹），等用户点首页的按钮。
-        controller.startIfPlugged { if (VpnConsent.isGranted(this)) requestStart(StartKind.PLUGGED) }
+        // 不需要 VPN 授权也能连（没有授权就走用户态协议栈），所以插着就自动开始。
+        controller.startIfPlugged { requestStart(StartKind.PLUGGED) }
     }
 
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        logUi("window_focus=$hasFocus")
-        if (hasFocus && screen == Screen.HOME) {
-            root.post {
-                if (screen == Screen.HOME && hasWindowFocus()) DisplayArea.measureVisibleArea(this, root)
+    override fun onPause() {
+        foreground = false
+        usbRefreshHandler.removeCallbacks(refreshUsb)
+        io.github.gcbond.openhc.connection.CarHome.detach(this)
+        super.onPause()
+    }
+
+    private fun measureHomeWindow() {
+        root.post {
+            if (screen != Screen.PROJECTION && hasWindowFocus() && currentFocus !is android.widget.EditText) {
+                io.github.gcbond.openhc.connection.DisplayArea.measureVisibleArea(this, root)
             }
         }
     }
 
-    override fun onPause() {
-        logUi("activity_pause")
-        io.github.gcbond.openhc.connection.CarHome.detach(this)
-        super.onPause()
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (::root.isInitialized && hasFocus && screen != Screen.PROJECTION) {
+            io.github.gcbond.openhc.projection.SystemBars.show(window, root)
+            measureHomeWindow()
+        }
     }
 
     /**
      * 界面没处理的方向盘、媒体键交给 [io.github.gcbond.openhc.input.MediaKeys]：有能发键的连接时转给手机并吃掉，
      * 系统就不再把它派给别的媒体应用；没有连接时照常交给系统。
      */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (screen == Screen.PROJECTION) io.github.gcbond.openhc.input.MediaKeys.traceWindow(event, hasWindowFocus())
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
         io.github.gcbond.openhc.input.MediaKeys.onWindowKey(event) || super.onKeyDown(keyCode, event)
 
@@ -402,7 +520,6 @@ class MainActivity : Activity() {
     @Deprecated("安卓 4.x 上没有 OnBackPressedDispatcher")
     @SuppressLint("GestureBackNavigation")
     override fun onBackPressed() {
-        logUi("user_back")
         when (screen) {
             Screen.SETTINGS -> closeSettings()
             Screen.PROJECTION -> {
@@ -421,10 +538,14 @@ class MainActivity : Activity() {
 
     private fun handleLaunch(intent: Intent?) {
         if (BootStart.isBootLaunch(intent)) {
-            Log.i(TAG, "开机自动打开：开始等插线")
-            requestStart(StartKind.BOOT)
+            if (BootStart.waitForCable(this)) {
+                DiagLog.i(TAG, "开机自动打开：开始等插线")
+                requestStart(StartKind.BOOT)
+            } else {
+                DiagLog.i(TAG, "开机自动打开：不等插线（插线时由系统拉起本应用再开始有线），无线自动连手机")
+            }
         } else if (intent?.action == BootStartPolicy.ACTION_SHOW_PROJECTION) {
-            Log.i(TAG, "开机静默连接：手机连上了，界面带到前台")
+            DiagLog.i(TAG, "开机静默连接：手机连上了，界面带到前台")
         } else {
             handleUsbAttach(intent)
         }
@@ -436,15 +557,25 @@ class MainActivity : Activity() {
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         // 被「设备接入」拉起，说明用户在系统框里同意过用本应用打开手机：之后有线会话先等系统自动授权。
         settings.usbAttachAccepted = true
-        logUi("activity_usb_attach")
-        // 这次「接入」是不是真的插上了手机（不是手机切换模式时的重新枚举）：真插上了就直接走有线插入流程。
+        DiagLog.i(TAG, "插线拉起")
+        // 这次「接入」是不是真的插上了手机（不是手机切换模式时的重新枚举）：真插上了就插线优先，让无线让出。
         controller.checkPlug { real ->
             if (real) requestStart(StartKind.PLUGGED) else requestStart(StartKind.USB_ATTACHED)
         }
     }
 
     private fun requestStart(kind: StartKind) {
-        logUi("request_start trigger=$kind")
+        // 真插上了手机（插线优先）：手机已经经蓝牙连上无线就不管插线（多半是在充电），无线照常用；
+        // 还在等手机（扫码、等回连、车机在拨）就让给有线。其它来由（点开始、开机等插线）照原规则：无线在进行就不开始。
+        val blocked = if (kind == StartKind.PLUGGED) wireless.phoneOnWireless else wireless.blocksWired
+        if (blocked) {
+            // 两种连接同时只能有一种：插线拉起时只记一笔，用户点开始时给出原因。
+            DiagLog.i(TAG, "无线连接正在进行，不开始有线连接（$kind）")
+            if (kind == StartKind.START) {
+                controller.reportBlocked(Notice.StartFailed(getString(R.string.wireless_notice_wireless_active)))
+            }
+            return
+        }
         pendingStart = kind
         askNextPermission()
     }
@@ -460,9 +591,7 @@ class MainActivity : Activity() {
             return
         }
         val audio = AudioPreferences(this)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
-            audio.micEnabled && !audio.micPermissionAsked && !MicPermission.granted(this)
-        ) {
+        if (audio.micEnabled && !audio.micPermissionAsked && !MicPermission.granted(this)) {
             audio.micPermissionAsked = true
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
             return
@@ -476,33 +605,39 @@ class MainActivity : Activity() {
             REQ_NOTIFICATION -> askNextPermission()
             REQ_MIC -> {
                 if (grantResults.firstOrNull() != PackageManager.PERMISSION_GRANTED) {
-                    Log.i(TAG, "用户没有给录音权限：这次不声明车机麦克风")
+                    DiagLog.i(TAG, "用户没有给录音权限：这次不声明车机麦克风")
                     Toast.makeText(this, R.string.mic_permission_denied, Toast.LENGTH_LONG).show()
                 }
                 askNextPermission()
             }
+            // 无线连接/车机主动拨号前申请的权限：给了就接着开始。
+            WirelessStartFlow.REQUEST_CODE -> wirelessStart.onPermissionResult()
+            // 设置页「补全手机蓝牙配对」申请的权限。
+            SettingsView.REQ_LE_PAIRING -> settingsView?.onPermissionResult()
         }
     }
 
     private fun continueStart() {
         val kind = pendingStart ?: return
-        when (val consent = VpnConsent.check(this)) {
-            VpnConsent.Status.Granted -> {
-                pendingStart = null
-                dispatch(kind)
+        pendingStart = null
+        // 开始连接一般不问 VPN 授权：有线在没有授权时会自己改走用户态协议栈（不建 TUN、不需要任何特权），
+        // 功能一样，没必要为了这件事打断用户。
+        // 例外是设置里选了「总是 TUN」：那一档没有授权就完全连不上（用户明确要 TUN，不能偷偷降级），
+        // 这时直接拉起系统授权页，否则「授权 VPN（必须）」按钮点了等于什么都没发生。
+        if (WiredNetworkPreferences(this).mode == WiredNetworkMode.TUN) {
+            when (VpnConsent.request(this, REQ_VPN)) {
+                VpnConsent.Status.Granted -> dispatch(kind)
+                is VpnConsent.Status.NeedsUserConsent -> {
+                    // 等 onActivityResult 回来再 dispatch；期间用户再点开始不算数，先记着。
+                    pendingStart = kind
+                }
+                is VpnConsent.Status.Unavailable -> {
+                    controller.reportBlocked(Notice.VpnUnavailable(getString(R.string.vpn_dialog_missing)))
+                }
             }
-            is VpnConsent.Status.NeedsUserConsent -> try {
-                @Suppress("DEPRECATION")
-                startActivityForResult(consent.intent, REQ_VPN)
-            } catch (e: ActivityNotFoundException) {
-                pendingStart = null
-                controller.reportBlocked(Notice.VpnUnavailable(getString(R.string.vpn_dialog_missing)))
-            }
-            is VpnConsent.Status.Unavailable -> {
-                pendingStart = null
-                controller.reportBlocked(Notice.VpnUnavailable(consent.reason))
-            }
+            return
         }
+        dispatch(kind)
     }
 
     @Deprecated("安卓 4.x 上没有 Activity Result API")
@@ -515,18 +650,23 @@ class MainActivity : Activity() {
             return
         }
         if (requestCode != REQ_VPN) return
+        // 「授权 VPN（必须）」按钮拉起的系统授权页回来了：同意就直接开始这次连接（pendingStart 是点按钮时记下的）。
+        // 不同意就留在首页，提示还是「需要授权」——那一档没有授权确实连不上。
         val kind = pendingStart
         pendingStart = null
-        if (kind == null) return
         if (resultCode == RESULT_OK && VpnConsent.isGranted(this)) {
-            dispatch(kind)
+            DiagLog.i(TAG, "用户同意 VPN 授权：有线连接走 TUN")
+            if (kind != null) dispatch(kind)
+            renderCurrent()
         } else {
-            Log.i(TAG, "用户没有同意 VPN 授权")
+            DiagLog.i(TAG, "用户没有同意 VPN 授权")
             controller.reportBlocked(Notice.VpnConsentRequired)
         }
     }
 
     private fun dispatch(kind: StartKind) {
+        // 无线在等手机的话先让出：真插上了手机（插线优先）时扫码等待、车机在拨也让；其它来由只让自动进入的等回连。
+        wireless.yieldToWired(plugged = kind == StartKind.PLUGGED)
         when (kind) {
             StartKind.START, StartKind.BOOT -> controller.start()
             StartKind.USB_ATTACHED, StartKind.PLUGGED -> controller.onUsbAttached()

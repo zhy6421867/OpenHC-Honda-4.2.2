@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">OpenHC 有线版</string>
+    <string name="app_name">OpenHC 无线+有线</string>
     <string name="home_tagline">开源的华为手机投屏接收端，装在车机上使用。与华为、比亚迪等公司无关。</string>
     <string name="home_version">版本 %1$s</string>
 
@@ -21,7 +21,7 @@
     <string name="settings_reconnect_reminder_message">当前连接还在按改动前的设置，改了的项：\n%1$s\n\n要生效请先「停止」，再重新连接。</string>
     <string name="settings_reconnect_reminder_projection">投屏中也能改，但要断开重连才按新设置走。</string>
     <string name="settings_reconnect_reminder_ok">知道了</string>
-    <string name="action_grant_vpn">去授权</string>
+    <string name="action_grant_vpn">授权 VPN（可选）</string>
     <string name="action_reset_trust">清除配对记录并重试</string>
     <string name="action_save">保存</string>
     <string name="action_clear">清除</string>
@@ -45,12 +45,12 @@
     <string name="hint_waiting_for_phone">用数据线把华为手机插到车机的 USB 口。手机保持解锁，并关闭 USB 调试。</string>
     <string name="hint_usb_debugging">手机开着 USB 调试时不响应车机。请在手机的「开发人员选项」里关闭「USB 调试」，关闭后会自动继续。</string>
     <string name="hint_usb_permission_phone">请在车机弹出的对话框里允许 OpenHC 访问这台手机。</string>
-    <string name="hint_usb_permission_network">手机已经切换过来，请再允许一次 USB 访问。</string>
+    <string name="hint_usb_permission_network">手机已切换到 USB 网卡。请在车机弹窗中允许 OpenHC 访问，授权后才会接收手机数据。</string>
     <string name="hint_sending_car_info">正在通知手机切换…</string>
     <string name="hint_phone_switch">等待手机响应。第一次连接这台车机时，手机上会弹出确认框，请点「连接」。</string>
     <string name="hint_phone_switch_slow">手机上有确认框请点「连接」。没有弹框的话，多半是这次插入手机不理车机：请拔掉数据线，等 5 秒以上再插回。</string>
     <string name="hint_opening_network">正在建立 USB 网络…</string>
-    <string name="hint_waiting_phone_link">USB 网络已通，等待手机连接…</string>
+    <string name="hint_waiting_phone_link">USB 网卡已打开，正在等待手机数据。若手机有连接提示，请在手机上确认。</string>
     <string name="hint_connecting">正在连接手机…</string>
     <string name="hint_handshake">手机已连上，正在握手…</string>
     <string name="hint_waiting_auth">握手完成，等待手机发起认证…</string>
@@ -70,7 +70,7 @@
     <!-- 提示与错误 -->
     <string name="notice_identity_missing">安装包不完整，连不了手机，请重新安装。</string>
     <string name="notice_identity_invalid">安装包不完整，连不了手机（%1$s），请重新安装。</string>
-    <string name="notice_vpn_required">有线连接需要 VPN 授权：只用来建一块本应用专用的虚拟网卡连手机，不影响车机自己上网。</string>
+    <string name="notice_vpn_required">这次连接没能建起虚拟网卡，改用自带的协议栈再试一次也行；想让它走更快的系统转发，可以授权 VPN（只用来建一块本应用专用的虚拟网卡连手机，不影响车机自己上网）。</string>
     <string name="notice_vpn_unavailable">这台车机不能用 VPN，无法有线连接：%1$s</string>
     <string name="notice_trust_corrupt">配对记录文件损坏（%1$s）。清除后，已配对的手机都要重新输入连接码。</string>
     <string name="notice_trust_unavailable">读不了配对记录：%1$s</string>
@@ -100,8 +100,7 @@
     <string name="end_wired_error">意外错误</string>
     <string name="end_session_handshake_timeout">手机没有按时完成握手</string>
     <string name="end_session_auth_closed">配对没有完成：手机断开了认证（在手机上取消了，或者连接码输错了）</string>
-    <string name="end_session_not_trusted">车机缺少免码重连所需的配对凭据。请拔线，在手机 HiCar 智行中移除这台车，再插线重新配对。</string>
-    <string name="end_session_reconnect_proof_failed">手机未通过免码认证（Peer(17)）。请拔线，在手机 HiCar 智行中移除这台车，等 5 秒再插线重新配对。</string>
+    <string name="end_session_not_trusted">手机要求免码回连，但车机上没有它的配对记录。请在手机上删除这台车机，再重新连接配对。</string>
     <string name="end_session_auth_failed">认证失败（%1$s）</string>
     <string name="end_session_keepalive">手机没有响应（保活超时）</string>
     <string name="end_projection_teardown">手机结束了投屏</string>
@@ -121,8 +120,21 @@
     <string name="settings_fps">画面流畅度（帧率）</string>
     <string name="settings_fps_auto">自动：按屏幕刷新率（%1$d fps）</string>
     <string name="settings_fps_fixed">%1$d 帧</string>
-    <string name="settings_fps_hint">帧率高于屏幕刷新率时，画面会隔几秒跳一下。</string>
+    <string name="settings_fps_hint">帧率高于屏幕刷新率时，画面会隔几秒跳一下。车机解码器跟不上时，画面会越来越不跟手，降到 30 帧通常就顺了。</string>
+    <string name="settings_fps_software_hint">软件解码已开：声明帧率最高 30 帧。</string>
+    <string name="settings_bt">车机蓝牙地址</string>
+    <string name="settings_bt_current_property">当前使用：%1$s（读自车机系统）</string>
+    <string name="settings_bt_current_manual">当前使用：%1$s（手动填写）</string>
+    <string name="settings_bt_current_unavailable">当前：没有取到，按 02:00:00:00:00:00 处理（有线照样能连）</string>
+    <string name="settings_bt_manual_label">手动填写（格式 AA:BB:CC:DD:EE:FF）</string>
+    <string name="settings_bt_invalid">格式不对，或者是占位地址</string>
     <string name="action_read_bt_address">自动读取本机蓝牙地址</string>
+    <string name="settings_bt_read_verify">请对照车机「设置 → 关于本机 / 状态信息」里的蓝牙地址，点下面正确的那一个（读到的值不一定对）。</string>
+    <string name="settings_bt_candidate_unusable">%1$s（来自%2$s，不可用）</string>
+    <string name="settings_bt_candidate">%1$s（来自%2$s）</string>
+    <string name="settings_bt_candidate_selected">✓ %1$s（来自%2$s）</string>
+    <string name="settings_bt_read_not_found">没读到。你的车机把地址放在了本应用读不到的地方，请手动填写（可在车机上执行 adb shell getprop | grep -i bt 查找）。</string>
+    <string name="settings_bt_hint">手填了有效地址时优先用手填的，清空就改用车机系统里读到的。地址变了，手机会把车机当成另一台车，需要重新输入连接码配对。</string>
 
     <!-- 车机主动连手机（RFCOMM 客户端方向） -->
     <string name="settings_reconnect_phone">车机主动连接</string>
@@ -144,15 +156,4 @@
     <string name="notification_waiting_text">用数据线把华为手机插到车机上</string>
     <string name="notification_replug_text">请拔掉数据线，等 5 秒以上再插回</string>
     <string name="notification_stopping_text">正在断开连接</string>
-    <string name="settings_log_mark">标记实测</string>
-    <string name="settings_log_mark_summary">记录手机和原车操作，方便对照视频与日志</string>
-    <string name="settings_log_mark_saved">已记录实测标记</string>
-    <string-array name="settings_log_mark_options">
-        <item>开始一轮测试</item>
-        <item>手机开相机／拍照／录像</item>
-        <item>切到原车摄像头</item>
-        <item>退出／返回 HiCar 投屏</item>
-        <item>刚才发生断连／黑屏</item>
-        <item>其他操作</item>
-    </string-array>
 </resources>

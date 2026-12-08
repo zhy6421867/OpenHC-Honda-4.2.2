@@ -42,6 +42,12 @@ enum class SessionChannel(val label: String) {
 
     /** 麦克风数据 TCP：手机连车机为麦克风 SETUP 开的端口；车机往上写声音。 */
     MIC("麦克风数据连接"),
+
+    /** 虚拟 Modem 扬声器数据 TCP：通话下行（手机 → 车机），手机连车机为虚拟 Modem SETUP 开的端口。 */
+    VIRMODEM_SPEAKER("通话下行连接"),
+
+    /** 虚拟 Modem 麦克风数据 TCP：通话上行（车机 → 手机）。 */
+    VIRMODEM_MIC("通话上行连接"),
 }
 
 /** 出事件或出错的那一层。 */
@@ -79,7 +85,12 @@ sealed class SessionAction : SessionOutput {
     }
 
     /** 把 [bytes] 原样写到连接 [id]（已是完整的线上字节，不要修改数组）。写失败调 [SessionLogic.onIoError]。 */
-    class Write(override val id: Int, val bytes: ByteArray) : SessionAction() {
+    class Write(
+        override val id: Int,
+        val bytes: ByteArray,
+        /** Optional local handoff result (a socket write or acceptance by the user-space stack). */
+        val onWrite: ((String, Int) -> Unit)? = null,
+    ) : SessionAction() {
         override fun toString() = "Write($id, ${bytes.size} 字节)"
     }
 
@@ -119,6 +130,19 @@ sealed class SessionAction : SessionOutput {
     /** 经 UDP socket [id] 发一个数据报（已是完整的线上字节）。 */
     class SendDatagram(override val id: Int, val bytes: ByteArray) : SessionAction() {
         override fun toString() = "SendDatagram($id, ${bytes.size} 字节)"
+    }
+
+    /**
+     * 经没 connect 的 UDP socket [id] 往 [host]:[port] 发一个数据报（通话上行：socket 是 bind 出来的监听口，
+     * 目标地址由手机的 SETUP 给出，逐包指定）。
+     */
+    class SendDatagramTo(
+        override val id: Int,
+        val host: String,
+        val port: Int,
+        val bytes: ByteArray,
+    ) : SessionAction() {
+        override fun toString() = "SendDatagramTo($id, $host:$port, ${bytes.size} 字节)"
     }
 }
 
@@ -229,7 +253,7 @@ sealed class EndReason {
         override fun toString() = "控制通道握手超时"
     }
 
-    class AuthFailed(val failure: AuthFailure, val mode: AuthMode? = null) : EndReason() {
+    class AuthFailed(val failure: AuthFailure) : EndReason() {
         override fun toString() = "认证失败（$failure）"
     }
 

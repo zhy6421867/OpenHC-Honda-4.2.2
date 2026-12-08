@@ -7,6 +7,7 @@ import io.github.gcbond.openhc.core.common.identity.DeviceId
 import io.github.gcbond.openhc.core.common.identity.HostIdentity
 import io.github.gcbond.openhc.core.common.identity.NearbyKeyMaterial
 import java.security.SecureRandom
+import java.util.UUID
 
 /**
  * nearby 层的入口：车机一端（服务端）在一条控制通道上的协议状态机，以及 carInfo、deviceId。
@@ -25,17 +26,40 @@ import java.security.SecureRandom
  *      手机连上后的数据交给 core:dmsdp。
  *    - 不认识的业务用 [rejectSocket] 拒绝。
  *
+ * 无线连接（[link] 不是 [NearbyLink.USB]）时的差别：
+ * - 蓝牙控制通道（[NearbyLink.BLUETOOTH]）：不报 TLV7；手机在消息层请求为认证开 RFCOMM 子通道（业务 19、协议 0），
+ *   调用方用 [rfcommServiceUuid] 开好 RFCOMM 监听后用 [acceptRfcommSocket] 回通道号；之后手机在资源层发数据通道协商
+ *   （[NearbyEvent.DataChannelRequested]），车机用 [acceptDataChannel] 回频率，手机回结果（[NearbyEvent.DataChannelResult]）；
+ *   车机建好网络、开好 TCP 监听后用 [requestWifiPeerAddress] 要手机 MAC（[NearbyEvent.WifiPeerAddress]），
+ *   再用 [sendWifiConnectionInfo] 发连接串。
+ * - WiFi 控制通道（[NearbyLink.WIFI]）：[start] 发完 connectId 后，车机再发一帧明文的版本、deviceId、加密请求
+ *   （车机在这条通道上先当一次发起方）；不报 TLV7；之后与有线相同，手机请求业务 20。
+ * - 车机主动回连（蓝牙控制通道、[initiator] 为 true，车机是 RFCOMM 客户端）：[start] 和 WiFi 通道一样先当发起方；
+ *   握手完成后车机用 [requestAuthChannel] 请手机为认证新开 RFCOMM 子通道（命令 3），手机回命令 4
+ *   （[NearbyEvent.AuthChannelReady] 带通道号，或 [NearbyEvent.AuthChannelRejected]），车机按通道号连过去；
+ *   认证之后的数据通道协商、要 MAC、发连接串与手机连上来时完全相同。
+ *
  * @param bluetoothAddress 车机蓝牙地址 `AA:BB:CC:DD:EE:FF`；取不到传 null。
  *   取不到或是 `02:00:00:00:00:00` 时 deviceId 按退化规则算，见 [deviceId]。
  *   [carInfo]、[deviceId] 和这里必须传同一个地址，三处的 deviceId 才同源。
  * @param random 生成 connectId 和每帧加密种子；测试里可以传固定序列的实现。只会调用它的 `nextBytes`。
+ * @param link 控制通道的承载，默认有线，见 [NearbyLink]。
+ * @param initiator 车机是不是这条控制通道的发起方（握手里先发版本、deviceId、加密请求）。WiFi 通道总是；
+ *   蓝牙通道只有车机主动回连时是；有线不会是。
  */
 class NearbySession(
     host: HostIdentity,
     keys: NearbyKeyMaterial,
     bluetoothAddress: String?,
     private val random: SecureRandom,
+    val link: NearbyLink = NearbyLink.USB,
+    val initiator: Boolean = link == NearbyLink.WIFI,
 ) {
+    init {
+        require(link != NearbyLink.USB || !initiator) { "有线控制通道上车机只当应答方" }
+        require(link != NearbyLink.WIFI || initiator) { "WiFi 控制通道上车机总是发起方" }
+    }
+
     private val identity = NearbyIdentity(host, bluetoothAddress)
     private val cipher = NearbyFrameCipher(keys)
     private val decoder = NearbyFrameDecoder()
@@ -58,6 +82,10 @@ class NearbySession(
     private var peerBluetooth: String? = null
     private var sentBluetoothRequest = false
 
+    /** 车机发出的认证子通道请求的业务标签（[requestAuthChannel]）；还没发为 null。 */
+    private var authRequestTag: ByteArray? = null
+    private var authAnswered = false
+
     /** 本机 deviceId 的 64 位大写十六进制文本，与 [Companion.deviceId] 相同。 */
     val deviceId: String get() = identity.deviceIdHex
 
@@ -69,7 +97,12 @@ class NearbySession(
     private var receivedFrames = 0L
     private var sentFrames = 0L
 
-    /** 握手收发统计与缺少的握手要素，用于诊断。 */
+    /**
+     * 握手进度的一句话说明，用于诊断：收发了多少字节多少帧、三样握手要素见到了哪些。
+     *
+     * 为什么要有它：实车（安卓 4.4 车机 + 华为手机，车机主动回连）上出现过「连得上、5 秒内一个字节没回」，
+     * 光看「握手没完成」分不清是手机没发数据、发了但拼不出帧、还是只缺某一项。
+     */
     val handshakeProgress: String
         get() {
             val missing = buildList {
@@ -87,15 +120,25 @@ class NearbySession(
 
     /**
      * 控制连接建立后立刻调用：发明文的 connectId（tag 15），并开始握手计时。
-     * 车机等手机先发版本、摘要和加密请求。
+     * 车机是应答方时（有线、手机连上来的蓝牙通道）不主动发版本、摘要、加密请求，等手机发。
+     * 车机是发起方时（[initiator]：WiFi 通道、车机主动回连的蓝牙通道）紧接着再发一帧明文
+     * `TLV1{02} TLV3(deviceId) TLV5{01}`，之后照常应答手机的请求。
      */
     fun start(nowMillis: Long): List<NearbyAction> {
         check(!started) { "start 只能调用一次" }
         started = true
         deadline = nowMillis + HANDSHAKE_TIMEOUT_MILLIS
-        val out = ArrayList<NearbyAction>(1)
+        val out = ArrayList<NearbyAction>(2)
         val payload = encodeTlv(ChannelManagement.TAG_CONNECT_ID, ChannelManagement.connectIdValue(nextConnectId()))
         send(ChannelManagement.OUTER_TYPE, payload, out)
+        if (initiator) {
+            val request = ByteWriter()
+                .tlv(ChannelManagement.TAG_VERSION_REQUEST, LOCAL_VERSION_VALUE)
+                .tlv(ChannelManagement.TAG_SUMMARY_REQUEST, ownDeviceIdText)
+                .tlv(ChannelManagement.TAG_ENCRYPTION_REQUEST, ENCRYPTION_ON)
+                .toByteArray()
+            send(ChannelManagement.OUTER_TYPE, request, out)
+        }
         return out
     }
 
@@ -148,6 +191,99 @@ class NearbySession(
             request.businessId, request.rawTag, 0)
     }
 
+    /**
+     * 接受蓝牙控制通道上的 RFCOMM 子通道请求：调用方已经用 [rfcommServiceUuid] 开好 RFCOMM 监听（不加密），
+     * [rfcommChannel] 是系统分配给它的通道号。应答：状态 0、端口位填通道号，通道、业务号、标签、协议照抄请求，
+     * 末尾带 16 字节 UUID。手机按通道号直接连过来（不查 SDP）。
+     */
+    fun acceptRfcommSocket(request: NearbyEvent.SocketRequested, rfcommChannel: Int): List<NearbyAction> {
+        check(!closed) { "控制通道已作废" }
+        check(link == NearbyLink.BLUETOOTH) { "只有蓝牙控制通道上才开 RFCOMM 子通道" }
+        require(rfcommChannel in 1..MAX_RFCOMM_CHANNEL) { "RFCOMM 通道号必须在 1～$MAX_RFCOMM_CHANNEL 之间，实际 $rfcommChannel" }
+        return respond(request.outerType, SocketMessages.STATUS_ACCEPTED, rfcommChannel, request.channel,
+            request.businessId, request.rawTag, request.protocol, uuidBytes(rfcommServiceUuid(request)))
+    }
+
+    /**
+     * 车机主动回连时，握手完成后调用：在消息层发命令 3，请手机为认证新开一条 RFCOMM 子通道
+     * （通道 = 蓝牙通道、业务 [BUSINESS_AUTH]、协议 0、不带 UUID）。[tag] 是业务标签（手机的设备名，UTF-8），
+     * 手机在命令 4 里原样回送，车机按业务号和它认出应答。只能调用一次。
+     */
+    fun requestAuthChannel(tag: ByteArray): List<NearbyAction> {
+        check(!closed) { "控制通道已作废" }
+        check(link == NearbyLink.BLUETOOTH && initiator) { "只有车机主动连上的蓝牙控制通道才请求认证子通道" }
+        check(handshakeComplete) { "控制通道握手还没完成" }
+        check(authRequestTag == null) { "认证子通道只请求一次" }
+        require(tag.isNotEmpty()) { "业务标签不能为空" }
+        authRequestTag = tag.copyOf()
+        return sendAuthChannelRequest(tag)
+    }
+
+    /**
+     * 手机拒绝过之后再请求一次认证子通道：通道、业务号、业务标签都不变，只把「已经应答过」的标记清掉，
+     * 好让手机这次的应答还能被 [onSocketResponse] 认出来。没请求过就抛异常。
+     *
+     * 为什么要重试：实车（安卓 5.1 车机 + 华为手机）上手机拒了一次之后就一直在等车机再问，
+     * 车机以前拒了只干等 120 秒，等于白白浪费一次机会。
+     */
+    fun repeatAuthChannelRequest(): List<NearbyAction> {
+        check(!closed) { "控制通道已作废" }
+        check(link == NearbyLink.BLUETOOTH && initiator) { "只有车机主动连上的蓝牙控制通道才请求认证子通道" }
+        check(handshakeComplete) { "控制通道握手还没完成" }
+        val tag = authRequestTag ?: throw IllegalStateException("还没请求过认证子通道")
+        authAnswered = false
+        return sendAuthChannelRequest(tag)
+    }
+
+    private fun sendAuthChannelRequest(tag: ByteArray): List<NearbyAction> {
+        val request = SocketMessages.Request(NearbyLink.BLUETOOTH.channel, BUSINESS_AUTH, tag.copyOf(), 0, null)
+        val out = ArrayList<NearbyAction>(1)
+        send(SocketMessages.OUTER_TYPE_MESSAGE, encodeTlv(SocketMessages.CMD_CREATE_REQUEST, SocketMessages.encodeRequest(request)), out)
+        return out
+    }
+
+    /**
+     * 接受数据通道协商（回资源层命令 2）：车机当组主，[frequencyMhz] 是车机马上要建（或已经开着）的网络的真实频率，
+     * 手机会照抄它去找网。
+     */
+    fun acceptDataChannel(request: NearbyEvent.DataChannelRequested, frequencyMhz: Int): List<NearbyAction> {
+        check(!closed) { "控制通道已作废" }
+        require(WifiChannels.channelOf(frequencyMhz) != null) { "不是 2.4 GHz 或 5 GHz 的信道频率: $frequencyMhz" }
+        val out = ArrayList<NearbyAction>(1)
+        send(SocketMessages.OUTER_TYPE_RESOURCE,
+            DataChannelMessages.acceptPayload(request.dataChannel, ROLE_GROUP_OWNER, frequencyMhz), out)
+        return out
+    }
+
+    /** 拒绝数据通道协商（回资源层命令 2，结果 2 或 255）。 */
+    fun rejectDataChannel(request: NearbyEvent.DataChannelRequested, refusal: DataChannelRefusal): List<NearbyAction> {
+        check(!closed) { "控制通道已作废" }
+        val out = ArrayList<NearbyAction>(1)
+        send(SocketMessages.OUTER_TYPE_RESOURCE, DataChannelMessages.refusePayload(request.dataChannel, refusal), out)
+        return out
+    }
+
+    /** 向手机要它的 WiFi MAC（WiFi 组网层 tag 1）。车机要在网络建好、TCP 监听开好之后再发。 */
+    fun requestWifiPeerAddress(): List<NearbyAction> =
+        wifiLink(NearbyLink.BLUETOOTH, encodeTlv(WifiLinkMessages.TAG_GET_PEER_MAC))
+
+    /** 发连接串（WiFi 组网层 tag 3）：手机据此加入车机的网络、连 TCP。 */
+    fun sendWifiConnectionInfo(info: WifiConnectionInfo): List<NearbyAction> =
+        wifiLink(NearbyLink.BLUETOOTH, encodeTlv(WifiLinkMessages.TAG_CONNECTION_INFO, info.encode().toByteArray(Charsets.UTF_8)))
+
+    /** 请求断开数据通道（WiFi 组网层 tag 5，在 WiFi 控制通道上发），对端会回 tag 6。 */
+    fun requestWifiDisconnect(): List<NearbyAction> =
+        wifiLink(NearbyLink.WIFI, encodeTlv(WifiLinkMessages.TAG_DISCONNECT))
+
+    private fun wifiLink(required: NearbyLink, payload: ByteArray): List<NearbyAction> {
+        check(!closed) { "控制通道已作废" }
+        check(link == required) { "这条消息只在 ${required.name} 控制通道上发" }
+        check(handshakeComplete) { "控制通道握手还没完成" }
+        val out = ArrayList<NearbyAction>(1)
+        send(WifiLinkMessages.OUTER_TYPE, payload, out)
+        return out
+    }
+
     private fun handleFrame(frame: NearbyFrame, out: MutableList<NearbyAction>) {
         var payload: ByteArray? = null
         try {
@@ -156,6 +292,8 @@ class NearbySession(
                 ChannelManagement.OUTER_TYPE -> handleChannelManagement(payload, out)
                 SocketMessages.OUTER_TYPE_MESSAGE, SocketMessages.OUTER_TYPE_RESOURCE ->
                     handleSocketLayer(frame.outerType, payload, out)
+                WifiLinkMessages.OUTER_TYPE ->
+                    if (link == NearbyLink.USB) handleUnknownLayer(frame.outerType, payload, out) else handleWifiLink(payload, out)
                 else -> handleUnknownLayer(frame.outerType, payload, out)
             }
         } catch (e: MalformedMessageException) {
@@ -187,7 +325,7 @@ class NearbySession(
      * 车机作为服务端的处理：逐条处理请求，应答按请求顺序拼成一帧发回。
      * 加密开关一收到就生效，所以同一帧里的应答已经按新状态发。
      * 有线时，加密开启、对端已知（收到过摘要）但还不知道对端蓝牙地址时，先单独发一帧 tag 7
-     * 报本机蓝牙地址（手机会回 tag 8），再发应答；这一帧只发一次。
+     * 报本机蓝牙地址（手机会回 tag 8），再发应答；这一帧只发一次。蓝牙和 WiFi 通道上对端地址已知，不发。
      */
     private fun handleChannelManagement(payload: ByteArray, out: MutableList<NearbyAction>) {
         val items = ChannelManagement.decode(payload)
@@ -226,7 +364,7 @@ class NearbySession(
             }
         }
         val peerKnown = peerSummary != null || peerDeviceId != null
-        if (encrypted && peerKnown && peerBluetooth == null && !sentBluetoothRequest) {
+        if (link == NearbyLink.USB && encrypted && peerKnown && peerBluetooth == null && !sentBluetoothRequest) {
             sentBluetoothRequest = true
             send(ChannelManagement.OUTER_TYPE, encodeTlv(ChannelManagement.TAG_BLUETOOTH_REQUEST, ownAddressText), out)
         }
@@ -242,44 +380,119 @@ class NearbySession(
     /** 资源层和消息层的一条，先整帧解完再动作。 */
     private sealed class LayerItem {
         class Socket(val request: SocketMessages.Request) : LayerItem()
+        class SocketResponse(val response: SocketMessages.Response, val tlv: Tlv) : LayerItem()
+        class DataChannel(val request: DataChannelMessages.Request) : LayerItem()
+        class Result(val result: DataChannelMessages.Result) : LayerItem()
+        object Probe : LayerItem()
         class Other(val tlv: Tlv) : LayerItem()
     }
 
     /**
      * 资源层和消息层：先把整帧解完再动作，避免解到一半出错时已经回了一部分应答。
-     * 握手没完成、或对端不支持 TCP 时拒绝建 socket 请求；其他命令原样交出。
+     * 握手没完成时收到的建 socket 请求直接拒绝；对端要的协议里没有 TCP 也拒绝（车机只会开 TCP），
+     * 蓝牙控制通道上协议 0 的请求除外：那是要车机开 RFCOMM 子通道。
+     * 蓝牙控制通道上另外处理消息层的探活（命令 1，回空的命令 2）和资源层的数据通道协商（命令 1、7）。
      */
     private fun handleSocketLayer(outerType: Int, payload: ByteArray, out: MutableList<NearbyAction>) {
-        val items = Tlv.parseAll(payload).map(::parseLayerItem)
+        val items = Tlv.parseAll(payload).map { parseLayerItem(outerType, it) }
         for (item in items) {
             when (item) {
                 is LayerItem.Socket -> onSocketRequest(outerType, item.request, out)
+                is LayerItem.SocketResponse -> onSocketResponse(item, out)
+                is LayerItem.DataChannel ->
+                    out.add(NearbyEvent.DataChannelRequested(item.request.dataChannel, item.request.capability))
+                is LayerItem.Result -> {
+                    val r = item.result
+                    out.add(NearbyEvent.DataChannelResult(r.dataChannel, r.result, r.role, r.frequencyMhz))
+                }
+                LayerItem.Probe -> send(SocketMessages.OUTER_TYPE_MESSAGE, encodeTlv(MESSAGE_PROBE_ACK), out)
                 is LayerItem.Other -> out.add(NearbyEvent.Unhandled(outerType, item.tlv.tag, item.tlv.valueView()))
             }
         }
     }
 
-    private fun parseLayerItem(t: Tlv): LayerItem {
-        if (t.tag != SocketMessages.CMD_CREATE_REQUEST) return LayerItem.Other(t)
-        return try {
-            LayerItem.Socket(SocketMessages.parseRequest(t.valueView()))
+    private fun parseLayerItem(outerType: Int, t: Tlv): LayerItem =
+        try {
+            parseLayerItemValue(outerType, t)
         } catch (e: MalformedMessageException) {
             throw MalformedMessageException("命令 ${t.tag}（${t.length} 字节）：${e.message}", e)
+        }
+
+    private fun parseLayerItemValue(outerType: Int, t: Tlv): LayerItem {
+        val bluetooth = link == NearbyLink.BLUETOOTH
+        return when {
+            t.tag == SocketMessages.CMD_CREATE_REQUEST -> LayerItem.Socket(SocketMessages.parseRequest(t.valueView()))
+            bluetooth && initiator && outerType == SocketMessages.OUTER_TYPE_MESSAGE && t.tag == SocketMessages.CMD_CREATE_RESPONSE ->
+                LayerItem.SocketResponse(SocketMessages.parseResponse(t.valueView()), t)
+            bluetooth && outerType == SocketMessages.OUTER_TYPE_MESSAGE && t.tag == MESSAGE_PROBE -> LayerItem.Probe
+            bluetooth && outerType == SocketMessages.OUTER_TYPE_RESOURCE && t.tag == DataChannelMessages.CMD_REQUEST ->
+                LayerItem.DataChannel(DataChannelMessages.parseRequest(t.valueView()))
+            bluetooth && outerType == SocketMessages.OUTER_TYPE_RESOURCE && t.tag == DataChannelMessages.CMD_RESULT ->
+                LayerItem.Result(DataChannelMessages.parseResult(t.valueView()))
+            else -> LayerItem.Other(t)
+        }
+    }
+
+    /**
+     * 命令 4：车机发出的认证子通道请求（[requestAuthChannel]）的应答。按业务号和标签认出是自己发的那条，
+     * 只认第一条；认不出、没发过请求或已经回过的原样交出（[NearbyEvent.Unhandled]）。
+     * 同意但通道号不在 1～[MAX_RFCOMM_CHANNEL] 的按拒绝算；UUID 不是 16 字节的不要。
+     */
+    private fun onSocketResponse(item: LayerItem.SocketResponse, out: MutableList<NearbyAction>) {
+        val r = item.response
+        val pending = authRequestTag
+        if (pending == null || authAnswered || r.businessId != BUSINESS_AUTH || !r.tag.contentEquals(pending)) {
+            out.add(NearbyEvent.Unhandled(SocketMessages.OUTER_TYPE_MESSAGE, item.tlv.tag, item.tlv.valueView()))
+            return
+        }
+        authAnswered = true
+        when {
+            r.status != SocketMessages.STATUS_ACCEPTED -> out.add(NearbyEvent.AuthChannelRejected(r.status))
+            r.port !in 1..MAX_RFCOMM_CHANNEL -> {
+                out.add(NearbyEvent.InputDiscarded("认证子通道应答里的通道号 ${r.port} 不在 1～$MAX_RFCOMM_CHANNEL", 0))
+                out.add(NearbyEvent.AuthChannelRejected(SocketMessages.STATUS_REJECTED))
+            }
+            else -> out.add(NearbyEvent.AuthChannelReady(r.port, r.uuid?.takeIf { it.size == UUID_BYTES }))
         }
     }
 
     private fun onSocketRequest(outerType: Int, req: SocketMessages.Request, out: MutableList<NearbyAction>) {
+        val rfcomm = link == NearbyLink.BLUETOOTH && req.protocol and SocketMessages.PROTOCOL_TCP == 0
+        // 蓝牙控制通道上通道字段可能填 0，按蓝牙通道（2）处理，应答里也回 2。
+        val channel = if (link == NearbyLink.BLUETOOTH && req.channel == 0) NearbyLink.BLUETOOTH.channel else req.channel
         val refusal = when {
             !handshakeComplete -> "控制通道握手还没完成"
+            rfcomm && req.uuid != null && req.uuid.size != UUID_BYTES -> "RFCOMM 子通道请求里的 uuid 不是 $UUID_BYTES 字节"
+            rfcomm -> null
             req.protocol and SocketMessages.PROTOCOL_TCP == 0 -> "对端请求的协议里没有 TCP"
             else -> null
         }
         if (refusal == null) {
-            out.add(NearbyEvent.SocketRequested(outerType, req.channel, req.businessId, req.tag, req.protocol, req.uuid))
+            out.add(NearbyEvent.SocketRequested(outerType, channel, req.businessId, req.tag, req.protocol, req.uuid))
         } else {
-            out.addAll(respond(outerType, SocketMessages.STATUS_REJECTED, 0, req.channel, req.businessId, req.tag, 0))
+            out.addAll(respond(outerType, SocketMessages.STATUS_REJECTED, 0, channel, req.businessId, req.tag, 0))
             val tagText = String(req.tag, Charsets.UTF_8)
-            out.add(NearbyEvent.SocketRequestRejected(req.channel, req.businessId, tagText, refusal))
+            out.add(NearbyEvent.SocketRequestRejected(channel, req.businessId, tagText, refusal))
+        }
+    }
+
+    /**
+     * WiFi 组网层（外层类型 33）：手机回的 MAC 或 `busy`、断开请求与应答。先整帧解完再动作；
+     * 收到断开请求自动回断开应答。车机才会发的 tag（1、3、4）和不认识的 tag 原样交出。
+     */
+    private fun handleWifiLink(payload: ByteArray, out: MutableList<NearbyAction>) {
+        val items = Tlv.parseAll(payload)
+        val macs = items.map { if (it.tag == WifiLinkMessages.TAG_PEER_MAC) WifiLinkMessages.parsePeerMac(it.valueView()) else null }
+        for ((i, t) in items.withIndex()) {
+            when (t.tag) {
+                WifiLinkMessages.TAG_PEER_MAC -> out.add(macs[i]?.let { NearbyEvent.WifiPeerAddress(it) } ?: NearbyEvent.WifiPeerBusy)
+                WifiLinkMessages.TAG_DISCONNECT -> {
+                    send(WifiLinkMessages.OUTER_TYPE, encodeTlv(WifiLinkMessages.TAG_DISCONNECT_ACK), out)
+                    out.add(NearbyEvent.WifiDisconnectRequested)
+                }
+                WifiLinkMessages.TAG_DISCONNECT_ACK -> out.add(NearbyEvent.WifiDisconnectAnswered)
+                else -> out.add(NearbyEvent.Unhandled(WifiLinkMessages.OUTER_TYPE, t.tag, t.valueView()))
+            }
         }
     }
 
@@ -299,9 +512,10 @@ class NearbySession(
 
     private fun respond(
         outerType: Int, status: Int, port: Int, channel: Int, businessId: Int, tag: ByteArray, protocol: Int,
+        uuid: ByteArray? = null,
     ): List<NearbyAction> {
         val out = ArrayList<NearbyAction>(1)
-        send(outerType, SocketMessages.responsePayload(status, port, channel, businessId, tag, protocol), out)
+        send(outerType, SocketMessages.responsePayload(status, port, channel, businessId, tag, protocol, uuid), out)
         return out
     }
 
@@ -325,7 +539,7 @@ class NearbySession(
     }
 
     override fun toString(): String =
-        "NearbySession(USB, 握手完成=$handshakeComplete, 加密=$encrypted, 已作废=$closed)"
+        "NearbySession(${link.name}, 握手完成=$handshakeComplete, 加密=$encrypted, 已作废=$closed)"
 
     companion object {
         /** carInfo 控制传输的 bmRequestType：主机到设备、厂商请求、目标为设备。 */
@@ -345,6 +559,38 @@ class NearbySession(
 
         /** 有线连接时控制通道的通道号。 */
         const val CHANNEL_USB = 6
+
+        /** 无线连接：经典蓝牙控制通道的通道号。 */
+        const val CHANNEL_BLUETOOTH = 2
+
+        /** 无线连接：WiFi 控制通道（也是数据通道协商里请求的数据通道）的通道号。 */
+        const val CHANNEL_WIFI = 3
+
+        /** 车机蓝牙控制通道的 RFCOMM 服务 UUID：手机对车机地址查 SDP 找这个 UUID 拿通道号再连。 */
+        val BLUETOOTH_SERVICE_UUID: UUID = UUID.fromString("0000FE35-0000-1000-8000-00805F9B34FB")
+
+        /** 手机的 RFCOMM 子通道请求没带 uuid 时用的 UUID。 */
+        val DEFAULT_SUBCHANNEL_UUID: UUID = UUID.fromString("0000FE36-0000-1000-8000-00805F9B34FB")
+
+        /** 数据通道协商里的角色：1 = 组主，2 = 组成员。车机只当组主。 */
+        const val ROLE_GROUP_OWNER = 1
+        const val ROLE_GROUP_CLIENT = 2
+
+        /** RFCOMM 通道号的上限。 */
+        const val MAX_RFCOMM_CHANNEL = 30
+
+        /** RFCOMM 子通道要监听的服务 UUID：请求里带了 16 字节 uuid 就用它，没带用 [DEFAULT_SUBCHANNEL_UUID]。 */
+        fun rfcommServiceUuid(request: NearbyEvent.SocketRequested): UUID {
+            val raw = request.uuid ?: return DEFAULT_SUBCHANNEL_UUID
+            require(raw.size == UUID_BYTES) { "uuid 应为 $UUID_BYTES 字节" }
+            var high = 0L
+            var low = 0L
+            for (i in 0 until 8) {
+                high = (high shl 8) or (raw[i].toLong() and 0xFF)
+                low = (low shl 8) or (raw[8 + i].toLong() and 0xFF)
+            }
+            return UUID(high, low)
+        }
 
         /** 配对认证的业务号与标签：手机请求车机为它新开一条 TCP，认证消息走那条 TCP。 */
         const val BUSINESS_AUTH = 19
@@ -381,6 +627,23 @@ class NearbySession(
         private const val SEEN_ALL = SEEN_VERSION or SEEN_SUMMARY or SEEN_ENCRYPTION
 
         private val LOCAL_VERSION_VALUE = byteArrayOf(ChannelManagement.LOCAL_VERSION.toByte())
+        private val ENCRYPTION_ON = byteArrayOf(1)
+
+        private const val UUID_BYTES = 16
+
         private val HEX = "0123456789ABCDEF".toCharArray()
+
+        /** 消息层的探活：收到命令 1 回空的命令 2。 */
+        private const val MESSAGE_PROBE = 1
+        private const val MESSAGE_PROBE_ACK = 2
+
+        private fun uuidBytes(uuid: UUID): ByteArray {
+            val out = ByteArray(UUID_BYTES)
+            for (i in 0 until 8) {
+                out[i] = (uuid.mostSignificantBits ushr (56 - 8 * i)).toByte()
+                out[8 + i] = (uuid.leastSignificantBits ushr (56 - 8 * i)).toByte()
+            }
+            return out
+        }
     }
 }

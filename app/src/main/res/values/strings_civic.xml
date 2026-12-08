@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_log_mark">标记实测</string>
+    <string name="settings_log_mark_summary">记录本轮操作时间，方便排查断连和黑屏</string>
+    <string name="settings_log_volume_removable">可移动存储</string>
+    <string name="settings_log_volume_missing">未找到所选可写存储，请重新选择。</string>
+    <string name="log_source_failed">应用日志不完整或不可用：%1$s</string>
+    <string name="log_export_write_failed">日志写入失败：%1$s。应用内日志未清空。</string>
+    <string name="log_export_fallback">所选存储不可用，已改存到 %1$s</string>
+    <string name="settings_civic_hotspot">车机热点</string>
+    <string name="settings_wifi_repair">Wi-Fi 修复</string>
+    <string name="civic_hotspot_external">高级备用：使用外置热点</string>
+    <string name="civic_hotspot_external_hint">使用车机上已安装的「热点」应用（base.apk）；由该应用开关热点</string>
+    <string name="civic_hotspot_external_password">外置热点密码</string>
+    <string name="wireless_network_line_external">使用「热点」应用已开启的 2.4 GHz 热点。</string>
+    <string name="wireless_network_line_civic_root">使用 OpenHC 内置 Root 热点。</string>
+    <string name="civic_hotspot_enabled">开启热点</string>
+    <string name="civic_hotspot_backend">无线连接使用内置热点</string>
+    <string name="civic_hotspot_backend_hint">无线连接时按需开启，不随开机或亮屏启动。</string>
+    <string name="civic_hotspot_apple">携带 Apple 广播标记</string>
+    <string name="civic_hotspot_save">保存热点参数</string>
+    <string name="civic_hotspot_reset">恢复默认热点配置</string>
+    <string name="civic_hotspot_reset_hint">内置热点默认名称 %1$s，信道 %2$d。默认密码容易猜到，日常使用请改成自己的密码。</string>
+    <string name="civic_hotspot_reset_confirm">将内置热点改为 %1$s / %2$s，使用信道 %3$d，并关闭 Apple 广播标记。已保存的内置热点参数会被替换。确认恢复？</string>
+    <string name="civic_hotspot_reset_done">已恢复默认热点配置，下次开启内置热点时生效。</string>
+    <string name="civic_hotspot_edit_while_busy">请先停止无线连接并关闭内置热点，等普通 Wi-Fi 恢复后再修改。</string>
+    <string name="civic_hotspot_ssid">热点名称（UTF-8 最多 32 字节）</string>
+    <string name="civic_hotspot_password">密码（8–63 位可见 ASCII，不含空格）</string>
+    <string name="civic_hotspot_channel">2.4 GHz 信道（1–13）</string>
+    <string name="civic_hotspot_check">检查环境 / 刷新状态</string>
+    <string name="civic_hotspot_status">状态：%1$s</string>
+    <string name="civic_hotspot_hint">仅建立局域网，不共享互联网。开启时会断开车机当前 Wi-Fi；关闭后恢复原状态。</string>
+    <string name="settings_appreciation">赞赏</string>
+    <string name="settings_appreciation_hint">如果愿意支持项目维护，请维护者喝咖啡，可以用微信扫描下方的赞赏码。赞赏完全自愿，金额随意，下载和问题反馈均免费；赞赏不代表购买软件、技术支持或车型适配服务。</string>
+    <string name="settings_appreciation_code">微信赞赏码</string>
+    <string name="settings_vehicle_log_export">导出车机系统和 Recovery 日志</string>
+    <string name="settings_vehicle_log_export_hint">仅在点击后只读采集，可能需要 Root 授权。导出到已选日志目录；读不到也会注明。</string>
+    <string name="settings_vehicle_log_started">正在采集车机日志…</string>
+    <string name="settings_vehicle_log_busy">正在采集，请稍候。</string>
+    <string name="settings_hotspot_orphan">清理内置热点残留</string>
+    <string name="settings_hotspot_orphan_hint">卸载或清数据后如提示热点残留，可用此入口。只清理确认属于 OpenHC 的热点，并尝试恢复普通 Wi-Fi。</string>
+</resources>

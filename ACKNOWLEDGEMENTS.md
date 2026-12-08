@@ -6,4 +6,4 @@
 - [237337942-netizen](https://github.com/237337942-netizen)：感谢在 [OpenHC Issue #146](https://github.com/GGBondLab/OpenHC/issues/146) 分享 Android 4.2.2 有线兼容线索，供旧车机 USB 修复和测试参考。
 - 感谢 OpenHarmony 等项目提供已注明来源与许可的第三方代码，见 [第三方声明](docs/THIRD_PARTY_NOTICES.md)。
 
-本仓库从上述版本的干净源码快照开设；既有上游历史请在原仓库查看。致谢不表示上述个人或项目认可、维护或授权本分支。
+原有有线版从上述快照开设。v213 使用上游 0.3.7 Android 4.x 的更新，并保留思域适配。既有上游历史请在原仓库查看。致谢不表示上述个人或项目认可、维护或授权本分支。

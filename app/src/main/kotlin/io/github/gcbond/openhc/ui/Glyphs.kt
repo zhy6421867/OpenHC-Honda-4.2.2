@@ -21,6 +21,8 @@ internal object Glyphs {
         "M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8z M12 2v2 M12 20v2 M4.9 4.9l1.4 1.4 M17.7 17.7l1.4 1.4 " +
             "M2 12h2 M20 12h2 M4.9 19.1l1.4-1.4 M17.7 6.3l1.4-1.4"
     const val Moon = "M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"
+    const val Wifi =
+        "M2 8.8a15 15 0 0 1 20 0 M5 12.4a10.5 10.5 0 0 1 14 0 M8.5 15.9a5.5 5.5 0 0 1 7 0 M12 19.5h0.01"
     const val Phone = "M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z M11 18h2"
     const val Plug = "M9 2v4 M15 2v4 M7 6h10v5a5 5 0 0 1-10 0z M12 16v6"
     const val Alert = "M12 3l10 18H2z M12 10v5 M12 18h0.01"
@@ -32,6 +34,8 @@ internal object Glyphs {
             "M3.5 10.5h6 M14.5 10.5h6 M12 14.5V21"
     const val Document = "M14 2H6v20h12V6z M14 2v4h4 M8 13h8 M8 17h5"
 
+    /** 两个箭头反向绕一圈：在两种无线方式之间换。 */
+    const val Swap = "M17 3l3 3-3 3 M20 6H8a4 4 0 0 0-4 4v1 M7 21l-3-3 3-3 M4 18h12a4 4 0 0 0 4-4v-1"
 }
 
 /**
@@ -69,6 +73,9 @@ internal class IconView(context: Context) : View(context) {
         layoutParams = android.view.ViewGroup.LayoutParams(sizePx, sizePx)
     }
 
+    // 保留 v321 的 API 16 兼容解析器；本构建固定 core-ktx 1.12.0，该实现已随 APK 打包。
+    // PathParser 在该版本标注库组可见，使用范围仅限这里的内置静态图标，不关闭其他 lint 检查。
+    @android.annotation.SuppressLint("RestrictedApi")
     override fun onDraw(canvas: Canvas) {
         val data = pathData
         if (data.isEmpty()) return

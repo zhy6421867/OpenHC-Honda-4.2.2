@@ -220,6 +220,11 @@ class ProjectionView @JvmOverloads constructor(
 
     /** 「全屏显示」：false 时保留原车状态栏和导航栏（见 [SystemBars.hide]）。在 [immersive] 之前设。 */
     var fullScreen: Boolean = true
+        set(value) {
+            if (field == value) return
+            field = value
+            if (immersive && io.github.gcbond.openhc.compat.Compat.isAttached(this)) hideSystemBars()
+        }
 
     private fun hideSystemBars() {
         val window = hostWindow() ?: return

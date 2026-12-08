@@ -43,3 +43,15 @@ internal object DecoderTiming {
     fun replayDelayMs(nowMs: Long, lastArrivalMs: Long): Long =
         if (lastArrivalMs >= 0 && nowMs - lastArrivalMs < ACTIVE_WINDOW_MS) REPLAY_GRACE_MS else 0L
 }
+
+/** Independent elapsed-time sampling for the legacy decoder's fast polling loop. */
+internal class DecoderStatsCadence(private val intervalMs: Long, startedAtMs: Long) {
+    private var lastSampleAtMs = startedAtMs
+
+    fun take(nowMs: Long): Boolean {
+        if (nowMs - lastSampleAtMs < intervalMs) return false
+        // A delayed tick produces just one snapshot covering the actual elapsed window.
+        lastSampleAtMs = nowMs
+        return true
+    }
+}

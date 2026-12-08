@@ -9,17 +9,23 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.util.Log
+import android.text.InputFilter
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import io.github.gcbond.openhc.BuildConfig
 import io.github.gcbond.openhc.R
+import io.github.gcbond.openhc.connection.BluetoothAddressCandidate
+import io.github.gcbond.openhc.connection.BluetoothAddressPolicy
+import io.github.gcbond.openhc.connection.BluetoothSource
 import io.github.gcbond.openhc.connection.DisplayPlan
 import io.github.gcbond.openhc.connection.ScreenSpec
 import io.github.gcbond.openhc.connection.UsbAutoConnect
@@ -27,19 +33,34 @@ import io.github.gcbond.openhc.connection.VideoClarity
 import io.github.gcbond.openhc.platform.media.AudioPreview
 import io.github.gcbond.openhc.platform.media.AudioStreamChoice
 import io.github.gcbond.openhc.platform.media.AudioUsage
+import io.github.gcbond.openhc.platform.media.DecoderCatalog
+import io.github.gcbond.openhc.platform.bluetooth.BleBeacon
+import io.github.gcbond.openhc.platform.bluetooth.BluetoothStatus
 import io.github.gcbond.openhc.platform.net.VpnConsent
+import io.github.gcbond.openhc.settings.AppLog
 import io.github.gcbond.openhc.settings.AppSettings
 import io.github.gcbond.openhc.settings.AudioPreferences
+import io.github.gcbond.openhc.settings.AutoConnectMode
 import io.github.gcbond.openhc.settings.ClarityPreferences
-import io.github.gcbond.openhc.settings.DiagnosticLog
-import io.github.gcbond.openhc.settings.DiagnosticLogStore
-import io.github.gcbond.openhc.settings.LogExport
 import io.github.gcbond.openhc.settings.MediaKeyPreferences
 import io.github.gcbond.openhc.settings.PcmPhoneRecord
+import io.github.gcbond.openhc.settings.VideoPreferences
+import io.github.gcbond.openhc.settings.WiredNetworkMode
+import io.github.gcbond.openhc.settings.WiredNetworkPreferences
+import io.github.gcbond.openhc.settings.WirelessNetworkPreferences
+import io.github.gcbond.openhc.settings.WirelessPreferences
 import io.github.gcbond.openhc.startup.BootOutcome
 import io.github.gcbond.openhc.startup.BootRecord
 import io.github.gcbond.openhc.startup.BootStart
 import io.github.gcbond.openhc.startup.BootStartPolicy
+import io.github.gcbond.openhc.wireless.LePairingFailure
+import io.github.gcbond.openhc.wireless.LePairingRules
+import io.github.gcbond.openhc.wireless.LePairingSession
+import io.github.gcbond.openhc.wireless.LePairingStage
+import io.github.gcbond.openhc.wireless.LePairingStatus
+import io.github.gcbond.openhc.wireless.PairedPhones
+import io.github.gcbond.openhc.wireless.PhoneLabel
+import io.github.gcbond.openhc.wireless.WirelessNetworkPlan
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
@@ -57,11 +78,14 @@ private const val RAIL_MIN = 700f
 /** 设置的分类：左边目录的一项，对应一类设置。 */
 private enum class SettingsCategory(val label: Int, val glyph: String) {
     PICTURE(R.string.settings_group_picture, Glyphs.Monitor),
-    CONNECTION(R.string.settings_group_connection, Glyphs.Plug),
+    CONNECTION(R.string.settings_group_connection, Glyphs.Wifi),
+    HOTSPOT(R.string.settings_civic_hotspot, Glyphs.Wifi),
+    WIFI_REPAIR(R.string.settings_wifi_repair, Glyphs.Wifi),
     STARTUP(R.string.settings_boot_title, Glyphs.Power),
     AUDIO(R.string.settings_audio, Glyphs.Speaker),
     KEYS(R.string.settings_media_keys, Glyphs.Wheel),
     DIAGNOSTICS(R.string.settings_group_diagnostic, Glyphs.Document),
+    APPRECIATION(R.string.settings_appreciation, Glyphs.Document),
 }
 
 internal class SettingsView(context: Context) : ScrollView(context) {
@@ -69,6 +93,7 @@ internal class SettingsView(context: Context) : ScrollView(context) {
     private val root = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private var onBackAction: () -> Unit = {}
     private var renderFn: (() -> Unit)? = null
+    private var pendingLePairing = false
 
     /** 宽屏目录里选中的那一类（页面重建时保留，不跟着 render 重置）。 */
     private var selectedCategory = SettingsCategory.PICTURE
@@ -76,6 +101,8 @@ internal class SettingsView(context: Context) : ScrollView(context) {
     /** 现在是不是「左边有目录」的排法：有目录时组名不重复写（目录已经写了分类名）。 */
     private var railMode = false
 
+    /** 「让车机连这台手机」点了以后回调给 Activity：车机主动拨这台手机。 */
+    private var reconnectPhoneAction: (String) -> Unit = {}
 
     init {
         setBackgroundColor(Palette.Background)
@@ -85,10 +112,14 @@ internal class SettingsView(context: Context) : ScrollView(context) {
 
     fun render(
         settings: AppSettings,
+        systemBluetoothAddress: String?,
+        onReadCandidates: () -> List<BluetoothAddressCandidate>,
         onBack: () -> Unit,
+        onReconnectPhone: (String) -> Unit = {},
         onToggleTheme: (Boolean) -> Unit = {},
     ) {
         onBackAction = onBack
+        reconnectPhoneAction = onReconnectPhone
         val widthDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
         val heightDp = resources.displayMetrics.heightPixels / resources.displayMetrics.density
         compactPage = heightDp < Dimens.CompactHeight
@@ -100,7 +131,7 @@ internal class SettingsView(context: Context) : ScrollView(context) {
 
         // 重画用同一个入口：设置项改完调 rebuild() 刷新界面。
         val rebuild = {
-            render(settings, onBack, onToggleTheme)
+            render(settings, systemBluetoothAddress, onReadCandidates, onBack, onReconnectPhone, onToggleTheme)
         }
         renderFn = rebuild
 
@@ -117,7 +148,7 @@ internal class SettingsView(context: Context) : ScrollView(context) {
         if (rail) {
             // 宽屏：左边分类目录，右边只显示选中的那一类。
             root.addView(
-                railLayout(settings, rebuild, compact),
+                railLayout(settings, systemBluetoothAddress, onReadCandidates, rebuild, compact),
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = context.dp(if (compact) 12f else 20f)
                 },
@@ -135,7 +166,7 @@ internal class SettingsView(context: Context) : ScrollView(context) {
         val column = context.column()
         SettingsCategory.entries.forEachIndexed { index, category ->
             column.addView(
-                categoryContent(category, settings, rebuild, compact),
+                categoryContent(category, settings, systemBluetoothAddress, onReadCandidates, rebuild, compact),
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     if (index > 0) topMargin = context.dp(if (compact) 12f else 20f)
                 },
@@ -160,6 +191,8 @@ internal class SettingsView(context: Context) : ScrollView(context) {
      */
     private fun railLayout(
         settings: AppSettings,
+        systemBluetoothAddress: String?,
+        onReadCandidates: () -> List<BluetoothAddressCandidate>,
         rebuild: () -> Unit,
         compact: Boolean,
     ): View {
@@ -178,7 +211,7 @@ internal class SettingsView(context: Context) : ScrollView(context) {
         )
 
         val content = context.column()
-        content.addView(categoryContent(selectedCategory, settings, rebuild, compact))
+        content.addView(categoryContent(selectedCategory, settings, systemBluetoothAddress, onReadCandidates, rebuild, compact))
         content.addView(footer(compact), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             topMargin = context.dp(20f)
             bottomMargin = context.dp(16f)
@@ -225,11 +258,16 @@ internal class SettingsView(context: Context) : ScrollView(context) {
     private fun categoryContent(
         category: SettingsCategory,
         settings: AppSettings,
+        systemBluetoothAddress: String?,
+        onReadCandidates: () -> List<BluetoothAddressCandidate>,
         rebuild: () -> Unit,
         compact: Boolean,
     ): View = when (category) {
         SettingsCategory.PICTURE -> pictureGroup(settings, rebuild, compact)
-        SettingsCategory.CONNECTION -> connectionGroup(rebuild)
+        SettingsCategory.CONNECTION -> connectionGroup(settings, systemBluetoothAddress, onReadCandidates, rebuild, compact)
+        SettingsCategory.HOTSPOT -> rootHotspotGroup()
+        SettingsCategory.WIFI_REPAIR -> wifiRepairGroup()
+        SettingsCategory.APPRECIATION -> appreciationGroup()
         SettingsCategory.STARTUP -> bootGroup(settings, rebuild, compact)
         SettingsCategory.AUDIO -> audioGroup(rebuild, compact)
         SettingsCategory.KEYS -> mediaKeyGroup(rebuild)
@@ -284,13 +322,41 @@ internal class SettingsView(context: Context) : ScrollView(context) {
         val fpsLabels = fpsValues.map {
             if (it == 0) context.getString(R.string.settings_choice_auto) else context.getString(R.string.settings_fps_fixed, it)
         }
+        val videoPrefs = VideoPreferences(context)
+        val softwareDecode = videoPrefs.softwareDecode
         rows += choiceRow(
             title = context.getString(R.string.settings_fps),
             options = fpsLabels,
             selected = fpsValues.indexOf(settings.fps).coerceAtLeast(0),
-            description = null,
+            description = if (softwareDecode) {
+                context.getString(R.string.settings_fps_hint) + " " + context.getString(R.string.settings_fps_software_hint)
+            } else {
+                context.getString(R.string.settings_fps_hint)
+            },
         ) { index ->
             settings.fps = fpsValues[index]
+            rebuild()
+        }
+
+        // 解码方式：硬件优先 / 软件解码。硬件解不动时换软件，帧率低一点但不会把连接拖垮。
+        val decodeModes = DecoderCatalog.Mode.entries
+        rows += choiceRow(
+            title = context.getString(R.string.settings_decode_mode),
+            options = decodeModes.map {
+                context.getString(
+                    if (it == DecoderCatalog.Mode.AUTO) {
+                        R.string.settings_decode_mode_auto
+                    } else {
+                        R.string.settings_decode_mode_software
+                    },
+                )
+            },
+            selected = decodeModes.indexOf(videoPrefs.decodeMode).coerceAtLeast(0),
+            description = context.getString(
+                if (softwareDecode) R.string.settings_decode_mode_hint_software else R.string.settings_decode_mode_hint_auto,
+            ),
+        ) { index ->
+            videoPrefs.decodeMode = decodeModes[index]
             rebuild()
         }
 
@@ -388,8 +454,53 @@ internal class SettingsView(context: Context) : ScrollView(context) {
 
     // ---------- 连接方式 ----------
 
-    private fun connectionGroup(rebuild: () -> Unit): View {
+    private fun connectionGroup(
+        settings: AppSettings,
+        systemBluetoothAddress: String?,
+        onReadCandidates: () -> List<BluetoothAddressCandidate>,
+        rebuild: () -> Unit,
+        compact: Boolean,
+    ): View {
+        val wirelessPrefs = WirelessPreferences(context)
         val rows = mutableListOf<View>()
+
+        // 只用数据线连接。
+        rows += switchRow(
+            context = context,
+            title = context.getString(R.string.settings_wireless_wired_only),
+            description = context.getString(R.string.settings_wireless_wired_only_hint),
+            checked = wirelessPrefs.wiredOnly,
+        ) { value ->
+            wirelessPrefs.wiredOnly = value
+            (context.applicationContext as? io.github.gcbond.openhc.OpenHcApp)?.wireless?.onWiredOnlyChanged()
+            rebuild()
+        }
+
+        // 首页显示「快速回连」（默认开）。
+        rows += switchRow(
+            context = context,
+            title = context.getString(R.string.settings_wireless_quick_connect),
+            description = context.getString(R.string.settings_wireless_quick_connect_hint),
+            checked = wirelessPrefs.quickConnect,
+        ) { value ->
+            wirelessPrefs.quickConnect = value
+            rebuild()
+        }
+
+        // 车机蓝牙地址。
+        rows += bluetoothAddressRow(settings, systemBluetoothAddress, onReadCandidates, rebuild)
+
+        // 车机主动去连手机（RFCOMM 客户端方向）：车机不让开蓝牙服务端时唯一的连法。
+        rows += reconnectPhoneRow()
+
+        // 补全手机蓝牙配对。
+        rows += settingsRow(
+            context,
+            context.getString(R.string.settings_le_pair),
+            context.getString(R.string.settings_le_pair_hint),
+            actionButton(context, context.getString(R.string.settings_le_pair_value)) { openLePairingDialog() },
+        )
+
         // 插线时不再弹窗。
         rows += switchRow(
             context = context,
@@ -403,7 +514,393 @@ internal class SettingsView(context: Context) : ScrollView(context) {
             rebuild()
         }
 
+        // 退出后恢复车机 WiFi。
+        val netPrefs = WirelessNetworkPreferences(context)
+        rows += switchRow(
+            context = context,
+            title = context.getString(R.string.settings_wireless_restore),
+            description = context.getString(R.string.settings_wireless_restore_hint),
+            checked = netPrefs.restoreWifiOnExit,
+        ) { value ->
+            netPrefs.restoreWifiOnExit = value
+            rebuild()
+        }
+
+        // 有线连接方式：自动 / 总是 TUN / 总是用户态协议栈（默认自动，保持老行为）。
+        rows += wiredModeRow(rebuild)
+
+        // 无线方式：车机开热点 / 5 GHz 直连 / 车机自带热点（三选，和 main 一致）。
+        rows += wirelessModeRow(wirelessPrefs, rebuild)
+
         return settingsGroup(context, context.getString(R.string.settings_group_connection), showTitle = !railMode, rows = rows)
+    }
+
+    /**
+     * 有线连接方式：自动 / 总是 TUN / 总是用户态协议栈。默认「自动」保持老行为（有 VPN 授权走 TUN，没有降级）。
+     * 车机上常开代理（Clash 之类）时选「用户态协议栈」，两者不抢 VPN。下次有线连接生效。
+     */
+    private fun wiredModeRow(rebuild: () -> Unit): View {
+        val prefs = WiredNetworkPreferences(context)
+        val modes = WiredNetworkMode.entries
+        val labels = listOf(
+            context.getString(R.string.settings_wired_mode_auto),
+            context.getString(R.string.settings_wired_mode_tun),
+            context.getString(R.string.settings_wired_mode_user_stack),
+        )
+        val selected = modes.indexOf(prefs.mode).coerceAtLeast(0)
+        val vpnGranted = VpnConsent.isGranted(context)
+        // 「自动」时把这次会走哪条路直接写出来，车主不用去猜自己的授权状态。
+        val autoNote = context.getString(
+            R.string.settings_wired_mode_note_auto,
+            context.getString(
+                if (vpnGranted) R.string.settings_wired_mode_tun else R.string.settings_wired_mode_user_stack,
+            ),
+        )
+        return cardChoiceRow(
+            context = context,
+            title = context.getString(R.string.settings_wired_mode),
+            options = listOf(
+                CardOption(context.getString(R.string.settings_wired_mode_auto), autoNote),
+                CardOption(
+                    context.getString(R.string.settings_wired_mode_tun),
+                    context.getString(R.string.settings_wired_mode_note_tun),
+                ),
+                CardOption(
+                    context.getString(R.string.settings_wired_mode_user_stack),
+                    context.getString(R.string.settings_wired_mode_note_user_stack),
+                ),
+            ),
+            selected = selected,
+            description = context.getString(R.string.settings_wired_mode_hint),
+        ) { index ->
+            prefs.mode = modes[index]
+            rebuild()
+        }
+    }
+
+    /**
+     * 无线方式（和 main 的三选卡片一致）：车机开热点 / 5 GHz 直连 / 车机自带热点。三项互斥，选中的那一项
+     * 下面展开它自己的设置。下次无线连接生效。
+     */
+    private fun wirelessModeRow(wirelessPrefs: WirelessPreferences, rebuild: () -> Unit): View {
+        val hotspot = io.github.gcbond.openhc.hotspot.RootHotspotPreferences(context)
+        if (hotspot.externalEnabled) {
+            return detailNote(context, "当前使用外置「热点」应用。请到「车机热点」修改设置或关闭外置模式。")
+        }
+        if (hotspot.backendEnabled) {
+            return detailNote(context, "当前使用 Root 热点。下列系统热点 / 直连选项暂停生效；请到「车机热点」关闭 Root 后端后再切换。")
+        }
+        val selected = when {
+            wirelessPrefs.carHotspot -> 2
+            wirelessPrefs.wifiDirect -> 1
+            else -> 0
+        }
+        val options = listOf(
+            CardOption(
+                context.getString(R.string.settings_wireless_mode_hotspot),
+                context.getString(R.string.settings_wireless_mode_hotspot_text),
+            ),
+            CardOption(
+                context.getString(R.string.settings_wireless_mode_direct),
+                context.getString(R.string.settings_wireless_mode_direct_text),
+                tag = context.getString(R.string.settings_tag_experimental),
+            ),
+            CardOption(
+                context.getString(R.string.settings_wireless_mode_car),
+                context.getString(R.string.settings_wireless_mode_car_text),
+                tag = context.getString(R.string.settings_tag_experimental),
+            ),
+        )
+        return cardChoiceRow(
+            context = context,
+            title = context.getString(R.string.settings_wireless_mode),
+            options = options,
+            selected = selected,
+            description = context.getString(R.string.settings_wireless_mode_hint),
+            detail = { index ->
+                when (index) {
+                    1 -> detailNote(context, context.getString(R.string.settings_wireless_mode_direct_note))
+                    2 -> carHotspotFields(wirelessPrefs, rebuild)
+                    else -> null
+                }
+            },
+        ) { index ->
+            // 三项互斥：选一个就把另外两个关掉。
+            wirelessPrefs.wifiDirect = index == 1
+            wirelessPrefs.carHotspot = index == 2
+            rebuild()
+        }
+    }
+
+    /**
+     * 「车机自带热点」选中时展开的设置：热点名 / 密码 / 频段。开着这一项时 OpenHC 不再自己开热点，
+     * 用车主在车机设置里开好的那个。安卓 4.x～7.x 上反射调 setWifiApEnabled 成功率低，这条路最稳。
+     */
+    private fun carHotspotFields(wirelessPrefs: WirelessPreferences, rebuild: () -> Unit): View {
+        val inner = context.column()
+        inner.addView(detailNote(context, context.getString(R.string.settings_wireless_mode_car_note)))
+
+        val nameInput = EditText(context).apply {
+            hint = context.getString(R.string.settings_car_hotspot_name)
+            setText(wirelessPrefs.carHotspotName)
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+            setTextColor(Palette.Text)
+            setHintTextColor(Palette.Muted)
+        }
+        val passwordInput = EditText(context).apply {
+            hint = context.getString(R.string.settings_car_hotspot_password)
+            setText(wirelessPrefs.carHotspotPassword)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+            setTextColor(Palette.Text)
+            setHintTextColor(Palette.Muted)
+        }
+        inner.addView(nameInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = context.dp(14f)
+            rightMargin = context.dp(14f)
+        })
+        inner.addView(passwordInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = context.dp(14f)
+            rightMargin = context.dp(14f)
+            topMargin = context.dp(6f)
+        })
+
+        val saveRow = context.row()
+        saveRow.addView(actionButton(context, context.getString(R.string.settings_car_hotspot_save)) {
+            val name = nameInput.text.toString().trim()
+            val password = passwordInput.text.toString()
+            if (name.isEmpty() || password.isEmpty()) {
+                Toast.makeText(context, R.string.settings_car_hotspot_save, Toast.LENGTH_SHORT).show()
+            } else {
+                wirelessPrefs.carHotspotName = name
+                wirelessPrefs.carHotspotPassword = password
+                Toast.makeText(context, R.string.settings_car_hotspot_saved, Toast.LENGTH_SHORT).show()
+                rebuild()
+            }
+        })
+        inner.addView(saveRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = context.dp(14f)
+            topMargin = context.dp(8f)
+        })
+
+        inner.addView(
+            switchRow(
+                context,
+                context.getString(R.string.settings_car_hotspot_5g),
+                null,
+                wirelessPrefs.carHotspotFiveGhz,
+            ) { value -> wirelessPrefs.carHotspotFiveGhz = value },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = context.dp(6f)
+            },
+        )
+        return inner
+    }
+
+    /** 车机蓝牙地址：显示当前值 + 来源；点开展开手动填写、保存、清除、自动读取。 */
+    private fun bluetoothAddressRow(
+        settings: AppSettings,
+        systemBluetoothAddress: String?,
+        onReadCandidates: () -> List<BluetoothAddressCandidate>,
+        rebuild: () -> Unit,
+    ): View {
+        val savedManual = settings.manualBluetoothAddress
+        val current = BluetoothAddressPolicy.choose(systemBluetoothAddress, savedManual)
+        val address = current.address
+
+        val inner = context.column()
+        val titleRow = context.row()
+        titleRow.addView(
+            context.column().apply {
+                addView(context.textView(context.getString(R.string.settings_bt), sizeSp = 15f))
+                addView(
+                    context.textView(address ?: context.getString(R.string.settings_bt_value_missing), sizeSp = 14f, color = if (address == null) Palette.Warn else Palette.Text).apply {
+                        setPadding(0, context.dp(2f), 0, 0)
+                    },
+                )
+            },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        inner.addView(titleRow)
+
+        val source = when (current.source) {
+            BluetoothSource.SYSTEM_PROPERTY -> context.getString(R.string.settings_bt_current_property, address ?: "")
+            BluetoothSource.MANUAL -> context.getString(R.string.settings_bt_current_manual, address ?: "")
+            BluetoothSource.UNAVAILABLE -> context.getString(R.string.settings_bt_current_unavailable)
+            BluetoothSource.PAIRED, BluetoothSource.GENERATED -> address ?: ""
+        }
+        inner.addView(context.textView(source + "\n" + context.getString(R.string.settings_bt_hint), sizeSp = 12f, color = Palette.Muted).apply {
+            setPadding(0, context.dp(4f), 0, 0)
+        })
+
+        // 手动填写。
+        val input = EditText(context).apply {
+            hint = context.getString(R.string.settings_bt_manual_label)
+            setText(savedManual ?: "")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+            filters = arrayOf(InputFilter.LengthFilter(17))
+            setSingleLine(true)
+            setTextColor(Palette.Text)
+            setHintTextColor(Palette.Muted)
+        }
+        inner.addView(input, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = context.dp(8f)
+        })
+
+        val buttonRow = context.row()
+        buttonRow.addView(actionButton(context, context.getString(R.string.action_save)) {
+            val normalized = BluetoothAddressPolicy.normalize(input.text.toString())
+            if (normalized != null) {
+                settings.manualBluetoothAddress = normalized
+                rebuild()
+            } else {
+                Toast.makeText(context, R.string.settings_bt_invalid, Toast.LENGTH_SHORT).show()
+            }
+        })
+        buttonRow.addView(actionButton(context, context.getString(R.string.action_clear)) {
+            settings.manualBluetoothAddress = null
+            rebuild()
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = context.dp(12f)
+        })
+        buttonRow.addView(actionButton(context, context.getString(R.string.action_read_bt_address)) {
+            val found = onReadCandidates()
+            if (found.isEmpty()) {
+                Toast.makeText(context, R.string.settings_bt_read_not_found, Toast.LENGTH_LONG).show()
+            } else {
+                // 列出所有候选值让车主对着「关于本机」挑。
+                showCandidates(found, input)
+            }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = context.dp(12f)
+        })
+        inner.addView(buttonRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = context.dp(8f)
+        })
+        // 行内边距和 settingsRow 一致：自绘的行（分段选择、地址、声道等）文字左边界才对得上。
+        return inner.apply { rowPadding(context) }
+    }
+
+    /**
+     * 「车机主动连接」：车机主动去连手机的蓝牙控制服务（RFCOMM 客户端方向）。
+     *
+     * 给开不了蓝牙服务端的车机用（有些车机拒绝 listenUsingInsecureRfcommWithServiceRecord，扫码那条路走不通）。
+     * 点开列出车机蓝牙里已配对的手机让车主选，也可以手填蓝牙地址；点了马上拨，不看「连成功过的手机」记录。
+     */
+    private fun reconnectPhoneRow(): View {
+        return settingsRow(
+            context,
+            context.getString(R.string.settings_reconnect_phone),
+            context.getString(R.string.settings_reconnect_phone_hint),
+            actionButton(context, context.getString(R.string.settings_reconnect_phone_value)) { showReconnectPhoneDialog() },
+        )
+    }
+
+    private fun showReconnectPhoneDialog() {
+        val inner = context.column()
+        inner.addView(
+            context.textView(context.getString(R.string.settings_reconnect_phone_dialog_hint), sizeSp = 13f, color = Palette.Muted),
+        )
+
+        // 对话框要先建出来：点手机时要先关掉它，否则它会盖在首页上，车主看不到连接进度和连接码。
+        var dialog: android.app.AlertDialog? = null
+        fun dial(address: String) {
+            dialog?.dismiss()
+            dialFromDialog(address)
+        }
+
+        val paired = PairedPhones.list(context)
+        val listBox = context.column()
+        if (paired.isEmpty()) {
+            listBox.addView(
+                context.textView(context.getString(R.string.settings_reconnect_phone_none), sizeSp = 13f, color = Palette.Warn).apply {
+                    setPadding(0, context.dp(8f), 0, 0)
+                },
+            )
+        } else {
+            paired.forEach { phone ->
+                listBox.addView(
+                    context.textView("${phone.name}\n${phone.address}", sizeSp = 14f).apply {
+                        setPadding(context.dp(4f), context.dp(9f), context.dp(4f), context.dp(9f))
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener { dial(phone.address) }
+                    },
+                )
+            }
+        }
+        // 列表高度按内容算：手机多才需要滚动，没配对时别让空列表占满屏幕把手填地址挤出可视区。
+        val listHeight = if (paired.isEmpty()) {
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        } else {
+            minOf(context.dp(220f), context.dp(56f) * paired.size + context.dp(8f))
+        }
+        inner.addView(ScrollView(context).apply {
+            addView(listBox)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, listHeight)
+        })
+
+        // 没配对过、或列表里没有要连的那台：手填地址。
+        inner.addView(context.textView(context.getString(R.string.settings_reconnect_phone_manual), sizeSp = 13f, color = Palette.Muted).apply {
+            setPadding(0, context.dp(10f), 0, context.dp(4f))
+        })
+        val input = EditText(context).apply {
+            hint = context.getString(R.string.settings_bt_manual_label)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+            filters = arrayOf(InputFilter.LengthFilter(17))
+            setSingleLine(true)
+            setTextColor(Palette.Text)
+            setHintTextColor(Palette.Muted)
+        }
+        inner.addView(input)
+
+        val alert = android.app.AlertDialog.Builder(context)
+            .setTitle(R.string.settings_reconnect_phone)
+            // 不再套一层 ScrollView：里层列表自己滚，外层再滚一次在老车机上容易点不动输入框。
+            .setView(inner.apply {
+                setPadding(context.dp(16f), context.dp(8f), context.dp(16f), context.dp(8f))
+            })
+            .setPositiveButton(R.string.settings_reconnect_phone_value, null)
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+        dialog = alert
+        // 手填地址点「连接」：格式对才拨，对话框留着让车主改。
+        alert.setOnShowListener {
+            alert.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val normalized = BluetoothAddressPolicy.normalize(input.text.toString())
+                if (normalized == null) {
+                    Toast.makeText(context, R.string.settings_bt_invalid, Toast.LENGTH_SHORT).show()
+                } else {
+                    dial(normalized)
+                }
+            }
+        }
+        alert.show()
+    }
+
+    private fun dialFromDialog(address: String) {
+        Toast.makeText(context, context.getString(R.string.settings_reconnect_phone_dialing, PhoneLabel.of(context, address)), Toast.LENGTH_LONG).show()
+        reconnectPhoneAction(address)
+    }
+
+    /** 自动读到的候选值：点一个填进输入框。 */
+    private fun showCandidates(candidates: List<BluetoothAddressCandidate>, input: EditText) {
+        val text = candidates.joinToString("\n") {
+            context.getString(
+                if (it.usable) R.string.settings_bt_candidate else R.string.settings_bt_candidate_unusable,
+                it.address,
+                it.source,
+            )
+        }
+        android.app.AlertDialog.Builder(context)
+            .setTitle(R.string.settings_bt_read_verify)
+            .setMessage(text)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                candidates.firstOrNull { it.usable }?.let { input.setText(it.address) }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     // ---------- 启动 ----------
@@ -413,6 +910,7 @@ internal class SettingsView(context: Context) : ScrollView(context) {
 
         val enabled = BootStart.isEnabled(context)
         val silent = BootStart.isSilent(context)
+        val wirelessPrefs = WirelessPreferences(context)
 
         rows += switchRow(
             context = context,
@@ -423,6 +921,9 @@ internal class SettingsView(context: Context) : ScrollView(context) {
             BootStart.setEnabled(context, value)
             rebuild()
         }
+
+        // 自动连接手机：四种模式（默认车机客户端模式，即快速回连）。
+        rows += autoConnectModeRow(wirelessPrefs, rebuild)
 
         // 开机静默连接。
         rows += switchRow(
@@ -484,6 +985,55 @@ internal class SettingsView(context: Context) : ScrollView(context) {
         return settingsGroup(context, context.getString(R.string.settings_boot_title), showTitle = !railMode, rows = rows)
     }
 
+    /**
+     * 自动连接手机：四张卡片选一个（自动 / 车机客户端模式 / BLE 广播 / 关闭），默认车机客户端模式（快速回连）。
+     * 选中的模式在应用启动、回到前台时按它自动连；「自动」按车机能不能发 BLE 广播分流。改完立即生效。
+     */
+    private fun autoConnectModeRow(wirelessPrefs: WirelessPreferences, rebuild: () -> Unit): View {
+        val modes = AutoConnectMode.entries
+        val current = wirelessPrefs.autoConnectMode
+        val selected = modes.indexOf(current).coerceAtLeast(0)
+        val adapter = BluetoothStatus.adapter(context)
+        val bleSupported = BleBeacon.support(adapter) is BleBeacon.Support.Available
+        // 「自动」这张卡把这次会走哪条路直接写出来，车主不用自己判断车机支不支持广播。
+        val autoText = context.getString(
+            if (bleSupported) R.string.settings_auto_mode_auto_ble else R.string.settings_auto_mode_auto_client,
+        )
+        return cardChoiceRow(
+            context = context,
+            title = context.getString(R.string.settings_auto_mode),
+            options = listOf(
+                CardOption(context.getString(R.string.settings_auto_mode_auto), autoText),
+                CardOption(
+                    context.getString(R.string.settings_auto_mode_client),
+                    context.getString(R.string.settings_auto_mode_client_text),
+                ),
+                CardOption(
+                    context.getString(R.string.settings_auto_mode_beacon),
+                    context.getString(R.string.settings_auto_mode_beacon_text),
+                ),
+                CardOption(
+                    context.getString(R.string.settings_auto_mode_off),
+                    context.getString(R.string.settings_auto_mode_off_text),
+                ),
+            ),
+            selected = selected,
+            description = context.getString(R.string.settings_auto_mode_hint),
+            detail = { index ->
+                when (modes[index]) {
+                    AutoConnectMode.CLIENT -> detailNote(context, context.getString(R.string.settings_auto_mode_client_note))
+                    AutoConnectMode.BEACON -> detailNote(context, context.getString(R.string.settings_auto_mode_beacon_note))
+                    AutoConnectMode.AUTO -> detailNote(context, context.getString(R.string.settings_auto_mode_auto_note))
+                    AutoConnectMode.OFF -> null
+                }
+            },
+        ) { index ->
+            wirelessPrefs.autoConnectMode = modes[index]
+            (context.applicationContext as? io.github.gcbond.openhc.OpenHcApp)?.wireless?.onAutoConnectChanged()
+            rebuild()
+        }
+    }
+
     private fun lastBootText(record: BootRecord): String {
         val time = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(record.atMillis))
         val kind = if (BootStartPolicy.isFreshBoot(record.sinceBootMillis)) {
@@ -500,6 +1050,8 @@ internal class SettingsView(context: Context) : ScrollView(context) {
                 BootOutcome.NOT_SHOWN -> R.string.settings_boot_outcome_not_shown
                 BootOutcome.FAILED -> R.string.settings_boot_outcome_failed
                 BootOutcome.SILENT_WIRED -> R.string.settings_boot_outcome_silent_wired
+                BootOutcome.SILENT_WIRELESS -> R.string.settings_boot_outcome_silent_wireless
+                BootOutcome.SILENT_STANDBY -> R.string.settings_boot_outcome_silent_standby
             },
         )
         return context.getString(R.string.settings_boot_last, time, kind, outcome)
@@ -625,7 +1177,7 @@ internal class SettingsView(context: Context) : ScrollView(context) {
         note.visibility = View.GONE
         head.addView(actionButton(context, context.getString(R.string.settings_audio_preview)) {
             AudioPreview.play(usage, selected, lowLatency) { result ->
-                Log.i("OpenHC-Audio", "试听${usage.label}：声道 ${AudioStreamChoice.label(result.stream)}")
+                AppLog.i("OpenHC-Audio", "试听${usage.label}：声道 ${AudioStreamChoice.label(result.stream)}")
                 Handler(Looper.getMainLooper()).post {
                     note.text = previewText(result)
                     note.visibility = View.VISIBLE
@@ -682,134 +1234,411 @@ internal class SettingsView(context: Context) : ScrollView(context) {
         else -> context.getString(R.string.settings_audio_preview_stream, result.stream)
     }
 
+    // ---------- Root 车机热点 ----------
+
+    private fun rootHotspotGroup(): View {
+        val prefs = io.github.gcbond.openhc.hotspot.RootHotspotPreferences(context)
+        val owner = io.github.gcbond.openhc.hotspot.RootHotspotOwner.get(context)
+        val rows = mutableListOf<View>()
+        val ui = Handler(Looper.getMainLooper())
+        val status = context.textView(context.getString(R.string.civic_hotspot_status, owner.status), sizeSp = 14f, color = Palette.Text)
+            .apply { rowPadding(context) }
+        fun show(message: String) {
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            status.text = context.getString(R.string.civic_hotspot_status, message)
+        }
+        fun wirelessActive(): Boolean =
+            (context.applicationContext as? io.github.gcbond.openhc.OpenHcApp)?.wirelessIfCreated?.blocksWired == true
+        fun canEditRootConfig(): Boolean = !owner.busy && !prefs.recoveryPending && !prefs.manualEnabled && !wirelessActive()
+        fun selectBackend(root: Boolean = false, external: Boolean = false) {
+            if (wirelessActive() || owner.busy || prefs.recoveryPending) {
+                show("请先停止无线连接并关闭内置热点，待 Wi-Fi 恢复后再切换")
+            } else if ((root && Build.VERSION.SDK_INT !in 16..19) || (external && Build.VERSION.SDK_INT !in 17..19)) {
+                show("此后端仅用于适配的 Android 4.x 车机")
+            } else if (!prefs.selectBackend(root, external)) {
+                show("设置保存失败")
+            } else {
+                io.github.gcbond.openhc.hotspot.RootHotspotService.sync(context)
+            }
+            rebuild()
+        }
+        fun field(title: Int, value: String, type: Int): EditText {
+            val edit = EditText(context).apply {
+                setSingleLine(true)
+                setTextColor(Palette.Text)
+                inputType = type
+                setText(value)
+                isSaveEnabled = false
+            }
+            rows += settingsRow(context, context.getString(title), "", edit)
+            return edit
+        }
+        rows += switchRow(context, context.getString(R.string.civic_hotspot_external),
+            context.getString(R.string.civic_hotspot_external_hint), prefs.externalEnabled) { value -> selectBackend(external = value) }
+        if (prefs.externalEnabled) {
+            val external = io.github.gcbond.openhc.hotspot.ExternalHotspotApp
+            rows += settingsRow(context, "外置热点应用", if (external.available(context)) "已安装「热点」；在该应用里开关热点"
+                else "未检测到「热点」；请先在车机安装附件 base.apk", actionButton(context, "打开热点应用") {
+                if (wirelessActive()) show("请先停止无线连接，再管理外置热点")
+                else if (!external.open(context)) show("打不开「热点」应用，请确认已安装并启用附件 base.apk")
+            })
+            val config = prefs.externalConfig()
+            val name = field(R.string.civic_hotspot_ssid, config.ssid, InputType.TYPE_CLASS_TEXT)
+            val password = field(R.string.civic_hotspot_external_password, config.password,
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+            val channel = field(R.string.civic_hotspot_channel, config.channel.toString(), InputType.TYPE_CLASS_NUMBER)
+            rows += settingsRow(context, "外置热点参数", "填写与「热点」应用一致的名称、密码和信道；仅保存到 OpenHC",
+                actionButton(context, context.getString(R.string.civic_hotspot_save)) {
+                    if (wirelessActive()) show("请先停止无线连接") else {
+                        val value = io.github.gcbond.openhc.hotspot.ExternalHotspotConfig(name.text.toString(),
+                            password.text.toString(), channel.text.toString().toIntOrNull() ?: 0)
+                        show(value.problem() ?: if (prefs.saveExternal(value)) "外置热点参数已保存" else "热点参数保存失败")
+                    }
+                })
+            rows += settingsRow(context, "外置热点状态", "只检测网卡地址；热点仅用于局域网投屏",
+                actionButton(context, "检查外置热点") {
+                    show(if (io.github.gcbond.openhc.platform.wifi.CivicHotspotNetwork.hasAddress())
+                        "wlan0 已有 192.168.42.1，可尝试无线连接" else "外置热点未就绪，请打开「热点」应用并开启")
+                })
+        } else {
+        rows += detailNote(context, context.getString(R.string.civic_hotspot_hint))
+        rows += switchRow(context, context.getString(R.string.civic_hotspot_backend),
+            context.getString(R.string.civic_hotspot_backend_hint), prefs.backendEnabled) { value -> selectBackend(root = value) }
+        rows += switchRow(context, context.getString(R.string.civic_hotspot_enabled),
+            "手动保持热点开启；平时不用打开，开始无线时会按需启动", prefs.manualEnabled) { value ->
+            if (wirelessActive()) {
+                show("请先停止当前无线连接")
+                rebuild()
+                return@switchRow
+            }
+            status.text = "正在处理，请等待 root 授权…"
+            owner.setManual(value) { message ->
+                ui.post {
+                    io.github.gcbond.openhc.hotspot.RootHotspotService.sync(context)
+                    show(message)
+                    rebuild()
+                }
+            }
+        }
+        val config = prefs.config()
+        val name = field(R.string.civic_hotspot_ssid, config.ssid, InputType.TYPE_CLASS_TEXT)
+        val password = field(R.string.civic_hotspot_password, config.password,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+        val channel = field(R.string.civic_hotspot_channel, config.channel.toString(), InputType.TYPE_CLASS_NUMBER)
+        var apple = config.appleMarker
+        rows += switchRow(context, context.getString(R.string.civic_hotspot_apple),
+            "可选：沿用附件的 vendor_elements，与 CarPlay 协议实现无关", apple) { apple = it }
+        rows += settingsRow(context, context.getString(R.string.civic_hotspot_save), "先关闭热点和无线连接，再保存参数",
+            actionButton(context, context.getString(R.string.civic_hotspot_save)) {
+                if (!canEditRootConfig()) {
+                    show(context.getString(R.string.civic_hotspot_edit_while_busy))
+                } else {
+                    val value = io.github.gcbond.openhc.hotspot.RootHotspotConfig(
+                        name.text.toString(), password.text.toString(), channel.text.toString().toIntOrNull() ?: 0, apple,
+                    )
+                    val problem = value.problem()
+                    if (problem != null) show(problem)
+                    else show(if (prefs.save(value)) "热点参数已保存" else "热点参数保存失败")
+                }
+            })
+        val defaults = io.github.gcbond.openhc.hotspot.RootHotspotDefaults.fresh()
+        val resetLabel = context.getString(R.string.civic_hotspot_reset)
+        rows += settingsRow(context, resetLabel,
+            context.getString(R.string.civic_hotspot_reset_hint, defaults.ssid, defaults.channel),
+            actionButton(context, resetLabel) {
+                if (!canEditRootConfig()) {
+                    show(context.getString(R.string.civic_hotspot_edit_while_busy))
+                } else {
+                    android.app.AlertDialog.Builder(context)
+                        .setTitle(resetLabel)
+                        .setMessage(context.getString(R.string.civic_hotspot_reset_confirm, defaults.ssid,
+                            defaults.password, defaults.channel))
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(android.R.string.ok) { _, _ ->
+                            if (!canEditRootConfig()) {
+                                show(context.getString(R.string.civic_hotspot_edit_while_busy))
+                            } else if (prefs.resetConfig()) {
+                                rebuild()
+                                show(context.getString(R.string.civic_hotspot_reset_done))
+                            } else {
+                                show("热点参数保存失败")
+                            }
+                        }
+                        .show()
+                }
+            })
+        rows += settingsRow(context, context.getString(R.string.civic_hotspot_check), "验证 root、系统程序、网卡或当前热点健康状态",
+            actionButton(context, context.getString(R.string.civic_hotspot_check)) {
+                status.text = "正在检查…"
+                owner.inspect { message -> ui.post { show(message); rebuild() } }
+            })
+        }
+        rows += status
+        return settingsGroup(context, context.getString(R.string.settings_civic_hotspot), showTitle = !railMode, rows = rows)
+    }
+
+    private fun wifiRepairGroup(): View {
+        val label = context.getString(R.string.settings_wifi_repair)
+        val description = "先停止无线连接，关闭系统热点或「热点」应用的外置热点。不会删除已保存的 Wi-Fi 网络。"
+        val ui = Handler(Looper.getMainLooper())
+        val status = context.textView("", color = Palette.Text2).apply { rowPadding(context) }
+        val legacy = Build.VERSION.SDK_INT in 16..19
+        var working = false
+        val repair = actionButton(context, if (legacy) "开始修复" else "打开系统 Wi-Fi 设置") {
+            if (!legacy) {
+                try { context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+                catch (_: ActivityNotFoundException) { status.text = "无法打开系统设置，请手动打开车机的 Wi-Fi 设置" }
+                return@actionButton
+            }
+            if (working) return@actionButton
+            val app = context.applicationContext as? io.github.gcbond.openhc.OpenHcApp
+            if (app?.wirelessIfCreated?.blocksWired == true) {
+                status.text = "请先停止无线连接"
+                return@actionButton
+            }
+            working = true
+            status.text = "正在检查 Wi-Fi 连接和 IP 地址…"
+            io.github.gcbond.openhc.hotspot.RootHotspotOwner.get(context).repairWifi { message -> ui.post {
+                working = false
+                status.text = message
+                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                io.github.gcbond.openhc.hotspot.RootHotspotService.sync(context)
+            } }
+        }
+        val clearOrphan = settingsRow(context, context.getString(R.string.settings_hotspot_orphan),
+            context.getString(R.string.settings_hotspot_orphan_hint),
+            actionButton(context, context.getString(R.string.settings_hotspot_orphan)) {
+                if (working) return@actionButton
+                val app = context.applicationContext as? io.github.gcbond.openhc.OpenHcApp
+                if (app?.wirelessIfCreated?.blocksWired == true) {
+                    status.text = "请先停止无线连接"
+                    return@actionButton
+                }
+                working = true
+                status.text = "正在确认内置热点归属…"
+                io.github.gcbond.openhc.hotspot.RootHotspotOwner.get(context).recoverOrphan { message -> ui.post {
+                    working = false
+                    status.text = message
+                    Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                    io.github.gcbond.openhc.hotspot.RootHotspotService.sync(context)
+                } }
+            })
+        val rows = mutableListOf<View>(settingsRow(context, label, description, repair))
+        if (legacy) rows += clearOrphan
+        rows += status
+        return settingsGroup(context, label, showTitle = !railMode, rows = rows)
+    }
+
+    private fun appreciationGroup(): View {
+        val title = context.getString(R.string.settings_appreciation)
+        val padding = context.dp(if (compactPage) 14f else 18f)
+        val maxCodeSize = context.dp(if (compactPage) 216f else 280f)
+        val panel = context.column().apply {
+            setPadding(padding, padding, padding, padding)
+            if (railMode) {
+                addView(context.textView(title, sizeSp = UiType.rowTitle(compactPage), color = Palette.Text).apply {
+                    setPadding(0, 0, 0, context.dp(4f))
+                })
+            }
+            addView(context.textView(context.getString(R.string.settings_appreciation_hint),
+                sizeSp = UiType.rowDesc(compactPage), color = Palette.Text2))
+            addView(ImageView(context).apply {
+                setImageResource(R.drawable.appreciation_medicine_scan)
+                contentDescription = context.getString(R.string.settings_appreciation_code)
+                adjustViewBounds = true
+                maxWidth = maxCodeSize
+                maxHeight = maxCodeSize
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = context.dp(if (compactPage) 12f else 16f)
+            })
+        }
+        return settingsGroup(context, title, showTitle = !railMode, rows = listOf(panel))
+    }
+
     // ---------- 诊断 ----------
 
     private fun diagnosticGroup(): View {
+        // 日志总开关（默认开）。关掉后一行都不记：文件不写、logcat 也不打，投屏时省掉全部日志开销。
+        // 出了问题再打开，重现一次就能拿到现场。
+        val enabledRow = switchRow(
+            context = context,
+            title = context.getString(R.string.settings_log_enabled),
+            description = context.getString(R.string.settings_log_enabled_hint),
+            checked = io.github.gcbond.openhc.settings.DiagnosticLog.isEnabled(),
+        ) { value ->
+            io.github.gcbond.openhc.settings.DiagnosticLog.setEnabled(value)
+            io.github.gcbond.openhc.platform.compat.DiagLog.enabled = value
+            AppSettings(context).diagnosticLogEnabled = value
+            rebuild()
+        }
         val view = settingsRow(
             context,
             context.getString(R.string.settings_log_open),
             context.getString(R.string.settings_log_summary),
             actionButton(context, context.getString(R.string.settings_log_open)) { openDiagnosticLog() },
         )
-        val location = settingsRow(
-            context,
-            context.getString(R.string.settings_log_location),
-            LogExport.preferredPath(context) ?: context.getString(R.string.settings_log_volume_internal),
-            actionButton(context, context.getString(R.string.settings_log_pick_location)) { chooseVolume(preferred = true) },
-        )
+        // 日志写在应用私有目录里（别的应用和文件管理器进不去），所以要给两条路把它弄出来：
+        // 「导出日志」直接落到固定的 /sdcard/OpenHC/（安卓 4.1～5.1 上靠安装即授予的写权限，不依赖文件选择器）；
+        // 「另存到指定目录」走系统的「另存为」，让车主自己挑（U 盘、内部存储都行）。
         val export = settingsRow(
             context,
             context.getString(R.string.settings_log_export),
             context.getString(R.string.settings_log_export_summary),
             actionButton(context, context.getString(R.string.settings_log_export)) { exportDiagnosticLog() },
         )
+        val upload = settingsRow(
+            context, "上传日志", "连接有外网的 Wi‑Fi 后，预览并上传诊断日志。",
+            actionButton(context, "上传日志") { OssUploadDialog.show(context) },
+        )
+        val carLogs = settingsRow(
+            context,
+            context.getString(R.string.settings_vehicle_log_export),
+            context.getString(R.string.settings_vehicle_log_export_hint),
+            actionButton(context, context.getString(R.string.settings_vehicle_log_export)) {
+                val started = io.github.gcbond.openhc.settings.VehicleLogExport.start(context) { message ->
+                    Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                }
+                Toast.makeText(context, if (started) R.string.settings_vehicle_log_started else
+                    R.string.settings_vehicle_log_busy, Toast.LENGTH_SHORT).show()
+            },
+        )
         val saveAs = settingsRow(
             context,
             context.getString(R.string.settings_log_save_as),
-            context.getString(R.string.settings_log_save_as_summary),
+            if (io.github.gcbond.openhc.settings.LogExport.canSaveToChosenFolder(context)) {
+                context.getString(R.string.settings_log_save_as_summary)
+            } else {
+                context.getString(R.string.settings_log_save_as_fallback_summary)
+            },
             actionButton(context, context.getString(R.string.settings_log_save_as)) { saveLogToChosenFolder() },
         )
-        val mark = settingsRow(
+        val share = settingsRow(
             context,
-            context.getString(R.string.settings_log_mark),
-            context.getString(R.string.settings_log_mark_summary),
-            actionButton(context, context.getString(R.string.settings_log_mark)) { markDiagnosticEvent() },
+            context.getString(R.string.log_share),
+            context.getString(R.string.log_share_subject),
+            actionButton(context, context.getString(R.string.log_share)) {
+                io.github.gcbond.openhc.settings.LogExport.share(context)
+            },
         )
+        val bluetooth = settingsRow(
+            context,
+            context.getString(R.string.settings_bluetooth_test),
+            context.getString(R.string.settings_bluetooth_test_summary),
+            actionButton(context, context.getString(R.string.settings_bluetooth_test)) { runBluetoothTest() },
+        )
+        // 日志一直自动记，超过 512 KB 会自动裁掉前面一半；想自己清一遍、从头记一次时用这个。
         val clear = settingsRow(
             context,
             context.getString(R.string.settings_log_clear),
             context.getString(R.string.settings_log_clear_summary),
             actionButton(context, context.getString(R.string.settings_log_clear)) { clearDiagnosticLog() },
         )
+        val marker = settingsRow(context, context.getString(R.string.settings_log_mark),
+            context.getString(R.string.settings_log_mark_summary),
+            actionButton(context, context.getString(R.string.settings_log_mark)) {
+                val text = EditText(context).apply { hint = "例如：首次插线 / 熄火重启 / 黑屏"; setSingleLine(true) }
+                android.app.AlertDialog.Builder(context).setTitle(R.string.settings_log_mark).setView(text)
+                    .setPositiveButton(android.R.string.ok) { _, _ ->
+                        io.github.gcbond.openhc.settings.DiagnosticLog.appendAlways("OpenHC-Marker", text.text.toString().take(160))
+                        Toast.makeText(context, "实测标记已记录", Toast.LENGTH_SHORT).show()
+                    }.setNegativeButton(android.R.string.cancel, null).show()
+            })
         return settingsGroup(
             context,
             context.getString(R.string.settings_group_diagnostic),
             showTitle = !railMode,
-            rows = listOf(mark, view, location, export, saveAs, clear),
+            rows = listOf(enabledRow, view, upload, export, saveAs, carLogs, share, bluetooth, marker, clear),
         )
     }
 
-    private fun markDiagnosticEvent() {
-        val app = context.applicationContext as io.github.gcbond.openhc.OpenHcApp
-        val tags = arrayOf("baseline", "phone_camera", "car_camera", "projection_return", "disconnect", "other")
+    /** 「清空日志」：删掉日志文件，之后重新开始记。清完给一句话说明清掉了多少。 */
+    private fun clearDiagnosticLog() {
+        val result = io.github.gcbond.openhc.settings.DiagnosticLog.clear()
+        val message = when (result) {
+            is io.github.gcbond.openhc.settings.DiagnosticLogStore.ClearResult.Cleared ->
+                if (result.hadEntries) "日志已清空" else context.getString(R.string.settings_log_clear_empty)
+            is io.github.gcbond.openhc.settings.DiagnosticLogStore.ClearResult.Failed -> "清空失败：${result.reason}"
+        }
+        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+    }
+
+    /**
+     * 蓝牙能力自检：不开连接、不连手机，直接把「开 RFCOMM 监听」这件事试一遍，看这台车机给不给开。
+     * 安卓 4.4 上失败只有一句 `Error: -1`，所以要一次把几种开法和环境都试出来，结果直接显示给用户看。
+     */
+    private fun runBluetoothTest() {
+        // 开监听、试通道号都要走系统蓝牙服务，最坏情况要几秒，放后台线程，别卡住界面。
+        val handler = Handler(Looper.getMainLooper())
+        Toast.makeText(context, R.string.settings_bluetooth_test_running, Toast.LENGTH_SHORT).show()
+        Thread({
+            val result = try {
+                io.github.gcbond.openhc.platform.bluetooth.RfcommListeners.selfTest(context)
+            } catch (e: Exception) {
+                "自检出错：${e.javaClass.simpleName}：${e.message}"
+            }
+            io.github.gcbond.openhc.settings.DiagnosticLog.log("OpenHC-Wireless", "蓝牙自检：$result")
+            handler.post {
+                android.app.AlertDialog.Builder(context)
+                    .setTitle(R.string.settings_bluetooth_test)
+                    .setMessage(result)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show()
+            }
+        }, "OpenHC-BluetoothTest").start()
+    }
+
+    /** 「导出日志」：直接写到固定的 /sdcard/OpenHC/，不弹任何界面。 */
+    private fun exportDiagnosticLog() {
+        val message = io.github.gcbond.openhc.settings.LogExport.saveToLegacyDir(context)
+        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+    }
+
+    /**
+     * 「另存到指定目录」：
+     * - 系统有「另存为」界面时交给它，车主在文件选择器里自己挑；
+     * - 没有时（老车机常被 ROM 裁掉）改用应用自己的目录列表，把能写的存储位置列出来让车主挑。
+     * 两种情况都不偷偷改写到固定目录——车主点了「挑地方」就得真的让他挑。
+     */
+    private fun saveLogToChosenFolder() {
+        val activity = context as? Activity
+        if (activity != null && io.github.gcbond.openhc.settings.LogExport.canSaveToChosenFolder(activity)) {
+            val error = io.github.gcbond.openhc.settings.LogExport.launchSave(activity)
+            if (error == null) return
+            Toast.makeText(context, error, Toast.LENGTH_LONG).show()
+        }
+        chooseFolderAndSave()
+    }
+
+    /** 应用自带的目录选择器：没有系统文件选择器时用。 */
+    private fun chooseFolderAndSave() {
+        val volumes = io.github.gcbond.openhc.settings.LogExport.writableVolumes(context)
+        if (volumes.isEmpty()) {
+            Toast.makeText(context, R.string.settings_log_save_as_unavailable, Toast.LENGTH_LONG).show()
+            return
+        }
+        val labels = volumes.map { "${it.label}\n${it.exportDir.absolutePath}" }.toTypedArray()
         android.app.AlertDialog.Builder(context)
-            .setTitle(R.string.settings_log_mark)
-            .setItems(R.array.settings_log_mark_options) { _, index ->
-                val state = app.connection.state.value
-                DiagnosticLog.log("OpenHC-Marker", "[${state.attempt}] user_marker=${tags[index]} phase=${state.phase}")
-                Toast.makeText(context, R.string.settings_log_mark_saved, Toast.LENGTH_SHORT).show()
+            .setTitle(R.string.settings_log_save_as)
+            .setItems(labels) { _, which ->
+                val volume = volumes[which]
+                io.github.gcbond.openhc.settings.LogExport.setPreferred(context, volume)
+                Toast.makeText(
+                    context,
+                    io.github.gcbond.openhc.settings.LogExport.saveToVolume(context, volume),
+                    Toast.LENGTH_LONG,
+                ).show()
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
-    private fun clearDiagnosticLog() {
-        val message = when (val result = DiagnosticLog.clear()) {
-            is DiagnosticLogStore.ClearResult.Cleared ->
-                context.getString(if (result.hadEntries) R.string.log_cleared else R.string.settings_log_clear_empty)
-            is DiagnosticLogStore.ClearResult.Failed ->
-                context.getString(R.string.settings_log_clear_failed, result.reason)
-        }
-        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-    }
-
-    private fun exportDiagnosticLog() {
-        val message = LogExport.saveToPreferred(context)
-        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-    }
-
-    private fun saveLogToChosenFolder() = chooseVolume(preferred = false)
-
-    private fun chooseVolume(preferred: Boolean) {
-        val volumes = LogExport.writableVolumes(context)
-        val activity = context as? Activity
-        val canUsePicker = !preferred && activity != null && LogExport.canSaveToChosenFolder(context)
-        val labels = volumes.map { it.label + "\n" + it.exportDir.absolutePath }
-        val dialog = android.app.AlertDialog.Builder(context)
-            .setTitle(if (preferred) R.string.settings_log_location else R.string.settings_log_save_as)
-            .setNegativeButton(android.R.string.cancel, null)
-        if (volumes.isEmpty()) {
-            dialog.setMessage(R.string.settings_log_save_as_unavailable)
-        } else {
-            dialog.setItems(labels.toTypedArray()) { _, which ->
-                val volume = volumes[which]
-                if (preferred) {
-                    LogExport.setPreferred(context, volume)
-                    rebuild()
-                } else {
-                    Toast.makeText(context, LogExport.saveToVolume(context, volume), Toast.LENGTH_LONG).show()
-                }
-            }
-            if (volumes.all { it.internal }) {
-                dialog.setPositiveButton(R.string.settings_log_usb_help) { _, _ ->
-                    Toast.makeText(context, R.string.settings_log_volume_missing, Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-        if (canUsePicker) {
-            dialog.setNeutralButton(R.string.settings_log_system_picker) { _, _ ->
-                LogExport.launchSave(requireNotNull(activity))?.let { message ->
-                    Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-        dialog.show()
-    }
-
     private fun openDiagnosticLog() {
-        val snapshot = DiagnosticLog.snapshot()
-        val warning = snapshot.problem?.let { context.getString(R.string.log_source_failed, it) }
-        val text = buildString {
-            if (warning != null) append(warning).append('\n')
-            when {
-                snapshot.content.isBlank() -> if (warning == null) append(context.getString(R.string.log_export_empty)) else Unit
-                snapshot.content.length <= 48_000 -> append(snapshot.content)
-                else -> {
-                    append(context.getString(R.string.settings_log_recent_only)).append('\n')
-                    val start = snapshot.content.indexOf('\n', snapshot.content.length - 48_000)
-                    append(snapshot.content, (start + 1).takeIf { it > 0 } ?: (snapshot.content.length - 48_000), snapshot.content.length)
-                }
-            }
+        val text = try {
+            io.github.gcbond.openhc.settings.DiagnosticLog.read()
+        } catch (e: Exception) {
+            e.message ?: e.javaClass.simpleName
         }
         val scroll = ScrollView(context).apply {
             setPadding(context.dp(12f), context.dp(8f), context.dp(12f), context.dp(8f))
@@ -822,11 +1651,91 @@ internal class SettingsView(context: Context) : ScrollView(context) {
         )
         android.app.AlertDialog.Builder(context)
             .setTitle(R.string.settings_log_open)
-            .setMessage(context.getString(R.string.settings_log_path, DiagnosticLog.location()
-                ?: context.getString(R.string.settings_log_source_unavailable)))
+            .setMessage(context.getString(R.string.settings_log_path, io.github.gcbond.openhc.settings.DiagnosticLog.location()))
             .setView(scroll)
             .setPositiveButton(android.R.string.ok, null)
             .setNeutralButton(R.string.log_export) { _, _ -> exportDiagnosticLog() }
             .show()
+    }
+
+    // ---------- 补全蓝牙配对对话框 ----------
+
+    private fun openLePairingDialog() {
+        // checkSelfPermission / requestPermissions 都是 API 23 才有，走 Compat：安卓 4.1 上权限装即授予，
+        // missing 会是空的，直接弹对话框。
+        val missing = LePairingRules.requiredPermissions(Build.VERSION.SDK_INT).filter {
+            !io.github.gcbond.openhc.compat.Compat.granted(context, it)
+        }
+        val activity = context as? Activity
+        if (missing.isNotEmpty() && activity != null) {
+            io.github.gcbond.openhc.compat.Compat.requestPermissions(activity, missing.toTypedArray(), REQ_LE_PAIRING)
+            pendingLePairing = true
+            return
+        }
+        showLePairingDialog()
+    }
+
+    fun showLePairingDialog() {
+        val session = LePairingSession(context)
+        val message = context.textView(context.getString(R.string.le_pair_preparing), sizeSp = 15f)
+        val dialog = android.app.AlertDialog.Builder(context)
+            .setTitle(R.string.le_pair_title)
+            .setView(ScrollView(context).apply {
+                setPadding(context.dp(16f), context.dp(8f), context.dp(16f), context.dp(8f))
+                addView(message)
+            })
+            .setNegativeButton(R.string.le_pair_cancel) { _, _ -> session.close("对话框关了") }
+            .setPositiveButton(R.string.le_pair_done) { _, _ -> session.close("对话框关了") }
+            .setCancelable(false)
+            .create()
+
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main)
+        scope.launch {
+            session.status.collect { status ->
+                message.text = pairingMessage(status)
+                message.setTextColor(if (status.stage == LePairingStage.FAILED) Palette.Warn else Palette.Text)
+            }
+        }
+        dialog.setOnDismissListener { session.close("对话框关了") }
+        session.start()
+        dialog.show()
+    }
+
+    private fun pairingMessage(status: LePairingStatus): String {
+        val name = LePairingRules.PAIRING_NAME
+        val detail = status.detail ?: context.getString(R.string.le_pair_reason_unknown)
+        return when (status.stage) {
+            LePairingStage.PREPARING -> context.getString(R.string.le_pair_preparing)
+            LePairingStage.ADVERTISING -> context.getString(R.string.le_pair_advertising, name)
+            LePairingStage.BONDING -> context.getString(R.string.le_pair_bonding)
+            LePairingStage.PAIRED -> context.getString(R.string.le_pair_paired)
+            LePairingStage.BOND_FAILED -> context.getString(R.string.le_pair_bond_failed, name)
+            LePairingStage.EXPIRED -> context.getString(R.string.le_pair_expired)
+            LePairingStage.FAILED -> when (status.failure) {
+                LePairingFailure.NO_BLUETOOTH -> context.getString(R.string.le_pair_failed_no_bluetooth)
+                LePairingFailure.BLUETOOTH_OFF -> context.getString(R.string.le_pair_failed_bluetooth_off)
+                LePairingFailure.PERMISSIONS -> context.getString(R.string.le_pair_failed_permissions)
+                LePairingFailure.NAME_UNKNOWN -> context.getString(R.string.le_pair_failed_name_unknown, name)
+                LePairingFailure.NAME_NOT_SAVED -> context.getString(R.string.le_pair_failed_name_not_saved)
+                LePairingFailure.RENAME_REFUSED -> context.getString(R.string.le_pair_failed_rename)
+                LePairingFailure.GATT -> context.getString(R.string.le_pair_failed_gatt, detail)
+                LePairingFailure.ADVERTISING_UNSUPPORTED -> context.getString(R.string.le_pair_failed_unsupported)
+                LePairingFailure.ADVERTISING_BUSY -> context.getString(R.string.le_pair_failed_busy)
+                LePairingFailure.ADVERTISING, null -> context.getString(R.string.le_pair_failed_advertising, detail)
+            }
+        }
+    }
+
+    /** 权限申请回来后才打开配对对话框。 */
+    fun onPermissionResult() {
+        if (pendingLePairing) {
+            pendingLePairing = false
+            showLePairingDialog()
+        }
+    }
+
+    internal companion object {
+        /** 「补全手机蓝牙配对」申请权限用的请求码；Activity 的 onRequestPermissionsResult 里按它回调 [onPermissionResult]。 */
+        const val REQ_LE_PAIRING = 2001
     }
 }

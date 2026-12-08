@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- 和手机之间的 TCP/UDP（经 USB 网卡）。 -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- 连接期间留在前台，切到后台不断（安卓 9 起要声明）。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <!-- 安卓 14 起前台服务要按类型声明权限。 -->
@@ -20,6 +22,53 @@
         手机继续用自己的麦克风。
     -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!--
+        无线连接（扫码 → 蓝牙 → WiFi：车机开热点）：
+        - 蓝牙：安卓 11 及以前是安装即授予的旧权限；安卓 12 起开 RFCOMM 监听要运行时权限「附近的设备」。
+        - WiFi：读写 WiFi 状态是普通权限；开本地热点在安卓 13 起要「附近的 WiFi 设备」（声明不用于定位），
+          更早的版本要精确位置（安卓 12/12L 上要和大致位置一起申请，系统框里才能选精确；安卓 8～12 开热点还要系统定位开关打开）。
+          安卓 9 及以下「退出后恢复车机 WiFi」用 CHANGE_WIFI_STATE 打开 WiFi。本应用不读取位置。
+    -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!--
+        无线自动回连：车机发 BLE 广播、挂 GATT 服务，让配对过的手机靠近时自己连上来。安卓 12 起发广播要运行时权限
+        （也在「附近的设备」里），开始无线连接时一起申请；拒绝了照样能扫码，只是不能自动回连。更早用上面的旧权限。
+        设置「补全手机蓝牙配对」也用这几个：临时改车机蓝牙名称、挂 GATT 服务、发带名称的广播，结束时改回名称。
+    -->
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <!--
+        安卓 8.0 以下没有「只供本地通信」的热点，只能用隐藏接口 setWifiApEnabled 开普通个人热点。
+        安卓 6.0～7.1 的系统在这个调用里还要求 WRITE_SETTINGS（appop），只能由用户在系统设置页打开；
+        安卓 5.x 上它是安装即授予。新版本不用这个接口，也不会去申请它。
+    -->
+    <uses-permission
+        android:name="android.permission.WRITE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+    <uses-permission
+        android:name="android.permission.ACCESS_FINE_LOCATION"
+        android:maxSdkVersion="32" />
+    <uses-permission
+        android:name="android.permission.ACCESS_COARSE_LOCATION"
+        android:maxSdkVersion="32" />
+    <!-- 这个属性安卓 12 起才有、这个权限安卓 13 起才有，老版本上两者都不起作用。 -->
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation"
+        tools:ignore="UnusedAttribute" />
+
+    <!-- 没有蓝牙的车机仍可安装，只是用不了无线连接。 -->
+    <uses-feature
+        android:name="android.hardware.bluetooth"
+        android:required="false" />
 
     <!--
         设置「开机自动打开 OpenHC」（默认关）：收开机广播（熄火后再点火时有的车机会重发），收到后打开界面。
@@ -51,16 +100,18 @@
         </intent>
     </queries>
 
+    <!-- 车机的本地安装列表在安装前读清单，应用标签直接写明，不依赖安装器加载字符串资源。 -->
     <application
         android:name=".OpenHcApp"
         android:allowBackup="false"
-        android:extractNativeLibs="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="false"
         android:icon="@drawable/ic_launcher"
-        android:label="@string/app_name"
+        android:label="${civicLabel}"
         android:supportsRtl="true"
         android:theme="@style/AppTheme">
+
+        <service android:name=".hotspot.RootHotspotService" android:exported="false" />
 
         <!--
             车机屏幕可能会旋转、切换昼夜，界面自己处理，不重建 Activity。
@@ -70,6 +121,7 @@
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
             android:exported="true"
+            android:label="${civicLauncherLabel}"
             android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -111,5 +163,40 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <!-- 无线投屏的前台服务：只由本应用自己启动。 -->
+        <service
+            android:name=".wireless.WirelessService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <!--
+            蓝牙连上自动连接：手机的经典蓝牙连上 / 断开车机时，由系统广播叫醒本应用。默认不启用，设置里打开
+            「蓝牙连上自动连接」（且没开「只用数据线连接」）时才启用，免得连别的蓝牙设备也把本应用拉起来。
+            这两个广播只有系统能发，所以导出也无妨（不导出的话系统蓝牙进程发的广播收不到）。
+        -->
+        <receiver
+            android:name=".wireless.BluetoothConnectionReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
+                <action android:name="android.bluetooth.device.action.ACL_DISCONNECTED" />
+            </intent-filter>
+        </receiver>
+
+        <!--
+            「分享」诊断日志时把缓存里的副本授权给接收方（微信、蓝牙、邮件）。
+            只开放 cacheDir/logs 这一个子目录，不暴露私有目录里的连接参数、信任库等文件。
+            authorities 要和 LogExport.authority() 一致。
+        -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.logfiles"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

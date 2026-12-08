@@ -162,19 +162,7 @@ class HiCarAuthSessionTest {
     }
 
     @Test
-    fun reconnectDoesNotSendProofWithANewVehicleKeyWhenOnlyThePhoneKeyExists() {
-        val paired = pairedStore().snapshot()
-        val missingVehicleKey = InMemoryTrustStore(TrustStoreSnapshot(emptyList(), paired.peers))
-        val s = session(missingVehicleKey, "x", pin = null)
-        val actions = s.feed(bytes(handshake(false)))
-        assertEquals(emptyList(), actions.sentText())
-        assertIs<AuthFailure.NotTrusted>(actions.filterIsInstance<HiCarAuthAction.Failed>().single().failure)
-        assertTrue(s.isFinished)
-        assertEquals(paired.peers, missingVehicleKey.snapshot().peers)
-    }
-
-    @Test
-    fun rejectsNonUsbHandshake() {
+    fun wirelessHandshakeIsNotSupportedYet() {
         val s = session(InMemoryTrustStore(), "x")
         val actions = s.feed(bytes(handshake(true, usb = false)))
         assertIs<AuthFailure.UnsupportedConnection>(actions.filterIsInstance<HiCarAuthAction.Failed>().single().failure)

@@ -12,6 +12,7 @@ internal object UsbRawDescriptors {
         val subclass: Int,
         val protocol: Int,
         val endpoints: MutableList<UsbEndpointDescription> = ArrayList(),
+        var ncmPacketFilter: Boolean = false,
     )
 
     fun resolve(device: UsbDeviceDescription, raw: ByteArray): UsbDeviceDescription {
@@ -26,11 +27,12 @@ internal object UsbRawDescriptors {
                             it.address == endpoint.address && it.type == endpoint.type && it.maxPacketSize == endpoint.maxPacketSize
                         }
                     }
-            }.map { it.alternate }.distinct()
+            }.distinctBy { it.alternate }
             if (matches.size != 1) {
-                throw IOException("USBALT cannot resolve interface ${iface.id}, index ${iface.index}: candidates=$matches")
+                throw IOException("USBALT cannot resolve interface ${iface.id}, index ${iface.index}: candidates=${matches.map { it.alternate }}")
             }
-            iface.copy(alternateSetting = matches.single())
+            val match = matches.single()
+            iface.copy(alternateSetting = match.alternate, ncmPacketFilter = match.ncmPacketFilter)
         })
     }
 
@@ -75,6 +77,15 @@ internal object UsbRawDescriptors {
                         iface.endpoints.size, u8(offset + 2), u8(offset + 3) and 3,
                         u8(offset + 4) or (u8(offset + 5) shl 8),
                     )
+                }
+                0x24 -> { // Class-specific interface descriptor, NCM Functional Descriptor (6 bytes).
+                    current?.let { iface ->
+                        if (iface.cls == 2 && iface.subclass == 13 && length >= 6 &&
+                            u8(offset + 2) == CdcNcm.FUNCTIONAL_DESCRIPTOR_SUBTYPE
+                        ) {
+                            iface.ncmPacketFilter = u8(offset + 5) and CdcNcm.CAP_ETHERNET_PACKET_FILTER != 0
+                        }
+                    }
                 }
             }
             offset += length

@@ -11,6 +11,7 @@ import io.github.gcbond.openhc.core.dmsdp.audio.AudioRoute
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamInfo
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamListener
 import io.github.gcbond.openhc.core.dmsdp.audio.CarAudioFocus
+import io.github.gcbond.openhc.core.dmsdp.audio.ControlAudioSupersede
 import io.github.gcbond.openhc.core.dmsdp.audio.PcmByteOrder
 import io.github.gcbond.openhc.core.dmsdp.audio.PhoneAudioFocus
 import io.github.gcbond.openhc.core.dmsdp.audio.PhoneCallPhase
@@ -41,6 +42,8 @@ import java.util.EnumMap
 internal class AudioOutput(
     context: Context,
     private val attemptId: Int,
+    /** 无线连接：音乐和导航多垫 [WIRELESS_CUSHION_MILLIS]（[AudioTuning.withCushion]），电话、提示与语音、铃声不垫。 */
+    private val wireless: Boolean = false,
     /** 我们是不是在替手机拿着媒体焦点，变化时在焦点线程上回调（媒体按钮会话跟着它建和关）。 */
     private val mediaFocusChanged: (Boolean) -> Unit = {},
     /** 把车机的焦点变化告诉手机（实现方投到协议线程上发）。 */
@@ -63,9 +66,29 @@ internal class AudioOutput(
 
     /** 最近一次收到控制连接上的声音的时间（elapsedRealtime）；在 [lock] 里读写。 */
     private var lastControlAudioAt = Long.MIN_VALUE / 2
+
+    /** 最近一次收到数据连接上声音的时间（elapsedRealtime），从没收到过是 [ControlAudioSupersede.NEVER]；在 [lock] 里读写。 */
+    private var lastDataAudioAt = ControlAudioSupersede.NEVER
+
+    /** 因为控制连接那一路是重复的、被丢掉的包数（统计行里显示）。 */
+    private var supersededPackets = 0L
+    // 只数接收量，不记录音频内容。数据端原始字节可区分「未收到」和「收到但没拆出音频包」。
+    private var audioDataBytes = 0L
+    private var audioDataPackets = 0L
+    private var audioControlPackets = 0L
+    private var callPacketLogged = false
     private var focus: AudioFocusController? = null
     private var closed = false
     private var muted = 0L
+
+    /**
+     * 视频是不是在播（决定音乐用厚缓冲还是薄缓冲）。
+     *
+     * 视频链路只要十几毫秒，音频厚缓冲却要一秒多，差一秒就是音画不同步（实测安卓 9 车机播视频时很明显）。
+     * 播视频时音乐改用薄缓冲，纯听音乐时用厚缓冲保证不断音。
+     */
+    @Volatile
+    private var videoActive = false
 
     /**
      * 一个播放器对应的一路声音。[lane] 是这一路的编号（[AudioPacket.lane]，见 [AudioBus.lane]）：手机往一路声音里混进
@@ -153,6 +176,12 @@ internal class AudioOutput(
     }
 
     override fun onAudioRawData(stream: AudioStreamInfo, data: ByteArray, offset: Int, length: Int) {
+        synchronized(lock) {
+            if (!closed && length > 0) {
+                if (audioDataBytes == 0L) DiagnosticLog.log(TAG, "[$attemptId] audio_first_data bytes=$length")
+                audioDataBytes += length
+            }
+        }
         capture()?.onRawData(stream, data, offset, length)
     }
 
@@ -169,13 +198,43 @@ internal class AudioOutput(
     private fun deliver(packet: AudioPacket, stale: MutableList<Stream>) {
         synchronized(lock) {
             if (closed) return
+            val control = packet.stream.dataSessionId.startsWith(AudioStreamInfo.CONTROL_SESSION_ID)
+            val firstOnChannel = if (control) audioControlPackets++ == 0L else audioDataPackets++ == 0L
+            val firstCall = packet.route == AudioRoute.CALL && !callPacketLogged
+            if (firstCall) callPacketLogged = true
+            if (firstOnChannel || firstCall) {
+                DiagnosticLog.log(TAG, "[$attemptId] audio_first_packet channel=${if (control) "control" else "data"}" +
+                    " transport=${packet.stream.transport} route=${packet.route} codec=${packet.codec}" +
+                    " bytes=${packet.length} playable=${packet.playable}")
+            }
             if (!packet.playable) {
                 muted++
                 if (muted == 1L) DiagnosticLog.log(TAG, "[$attemptId] 载荷不像声音（多半还有一层没解开），静音不放；看分帧识别的日志和抓包")
                 return
             }
+            val now = SystemClock.elapsedRealtime()
+            if (control) {
+                lastControlAudioAt = now
+            } else {
+                lastDataAudioAt = now
+            }
+            // 数据连接已经在送声音时，控制连接那一路送的是同一份声音，丢掉，免得两个播放器各放一遍（见 ControlAudioSupersede）。
+            if (ControlAudioSupersede.drop(control, now, lastDataAudioAt)) {
+                supersededPackets++
+                if (supersededPackets == 1L) {
+                    // 之前从控制连接建出来的播放器也一起关掉：它里面还攒着同一份声音的旧数据，留着会继续放一遍。
+                    val dup = streams.values.filter { it.key.dataSessionId.startsWith(AudioStreamInfo.CONTROL_SESSION_ID) }
+                    for (stream in dup) streams.remove(stream.key)
+                    stale += dup
+                    DiagnosticLog.log(
+                        TAG,
+                        "[$attemptId] 数据连接已经在送声音，控制连接那一路是重复的，丢掉不放" +
+                            if (dup.isEmpty()) "（累计在统计里）" else "（关掉控制连接的 ${dup.size} 个播放器）",
+                    )
+                }
+                return
+            }
             val stream = streamFor(packet, stale) ?: return
-            if (packet.stream.dataSessionId.startsWith(AudioStreamInfo.CONTROL_SESSION_ID)) lastControlAudioAt = SystemClock.elapsedRealtime()
             val target = stream.player
             when (packet.codec) {
                 AudioCodec.PCM -> target.queuePcm(
@@ -186,14 +245,27 @@ internal class AudioOutput(
             stream.packets++
             if (stream.packets % STATS_EVERY == 0L) {
                 val underruns = target.trackUnderruns?.let { "，音轨欠载 $it 次" } ?: ""
+                val dup = if (supersededPackets > 0) "，控制连接重复丢 $supersededPackets 包" else ""
                 DiagnosticLog.log(
                     TAG,
-                    "[$attemptId] ${stream.label()}已送进播放器 ${stream.packets} 包（静音 $muted）；${target.latency ?: "延迟还没测到"}；" +
+                    "[$attemptId] ${stream.label()}已送进播放器 ${stream.packets} 包（静音 $muted$dup）；${target.latency ?: "延迟还没测到"}；" +
                         "起播压回丢 ${target.startTrimmedMillis}ms，削峰丢 ${target.trimmedMillis}ms（${target.trimmedChunks} 块），" +
                         "突发超限丢 ${target.droppedMillis}ms，放空 ${target.starvations} 次$underruns",
                 )
             }
         }
+    }
+
+    /**
+     * 视频开始/停止出帧时由视频侧调用。
+     *
+     * 只影响**之后新建**的音乐播放器：已经在播的播放器换缓冲要重建音轨，会断一下声音，比不同步更难受。
+     * 实际使用中投屏时视频流一直在，第一个音乐播放器建出来就是对的。
+     */
+    fun onVideoActive(active: Boolean) {
+        if (videoActive == active) return
+        videoActive = active
+        DiagnosticLog.log(TAG, "[$attemptId] 视频${if (active) "开始出帧，音乐改用薄缓冲（保证音画同步）" else "停止出帧，音乐恢复厚缓冲"}")
     }
 
     /** 连接结束：停掉播放、放掉焦点、写完抓包。只在调度线程上调用（执行器已经停了，不会再有回调）。 */
@@ -203,6 +275,8 @@ internal class AudioOutput(
             closed = true
             streams.values.toList().also { streams.clear() }
         }
+        DiagnosticLog.log(TAG, "[$attemptId] audio_received link=${if (wireless) "wireless" else "wired"} " +
+            "data_bytes=$audioDataBytes data_packets=$audioDataPackets control_packets=$audioControlPackets")
         for (stream in all) stream.finish()
         // 各路的「停止出声」已经投给焦点控制；它在这些之后放掉全部焦点、停线程。
         synchronized(lock) { focus.also { focus = null } }?.close()
@@ -310,7 +384,10 @@ internal class AudioOutput(
         }
         val usage = usageOf(packet.route)
         val stream = Stream(key, usage)
-        stream.player = AudioPlayer(format, stream, tuning, usage)
+        // 播视频时音乐不垫：垫下去就是一秒的音画不同步。纯听音乐时垫（无线还要再多垫一点）。
+        val videoThin = videoActive && usage == AudioUsage.MEDIA
+        val cushioned = wireless && !videoThin && (usage == AudioUsage.MEDIA || usage == AudioUsage.NAVIGATION)
+        stream.player = AudioPlayer(format, stream, if (cushioned) tuning.withCushion(WIRELESS_CUSHION_MILLIS) else tuning, usage)
         volumes[usage]?.let { stream.player.setVolume(it) }
         streams[key] = stream
         DiagnosticLog.log(
@@ -344,6 +421,9 @@ internal class AudioOutput(
 
         /** 每一路每这么多包记一行统计（媒体 AAC 约 10 秒）。 */
         const val STATS_EVERY = 500L
+
+        /** 无线时音乐和导航多攒的毫秒数：车机扫描 WiFi 时投屏信道一次停 0.1～0.3 秒，留点余量。 */
+        const val WIRELESS_CUSHION_MILLIS = 300
 
         /** 控制连接上的声音这么久之内收到过，就算还在放。 */
         private const val CONTROL_AUDIO_ACTIVE_MS = 1_500L

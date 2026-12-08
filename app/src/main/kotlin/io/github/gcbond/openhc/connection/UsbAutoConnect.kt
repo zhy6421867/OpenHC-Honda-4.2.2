@@ -3,8 +3,8 @@ package io.github.gcbond.openhc.connection
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
-import android.util.Log
 import io.github.gcbond.openhc.MainActivity
+import io.github.gcbond.openhc.platform.compat.DiagLog
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,9 +47,9 @@ internal object UsbAutoConnect {
         }
         try {
             context.packageManager.setComponentEnabledSetting(component(context), state, PackageManager.DONT_KILL_APP)
-            Log.i(TAG, "插线时不再弹窗：${if (enabled) "开（USB 过滤器已启用）" else "关（USB 过滤器已停用）"}")
+            DiagLog.i(TAG, "插线时不再弹窗：${if (enabled) "开（USB 过滤器已启用）" else "关（USB 过滤器已停用）"}")
         } catch (e: RuntimeException) {
-            Log.e(TAG, "切换 USB 过滤器失败", e)
+            DiagLog.e(TAG, "切换 USB 过滤器失败", e)
         }
         mutableChanges.update { it + 1 }
     }
@@ -72,8 +72,8 @@ object UsbAutoConnectPolicy {
 
     /**
      * 等系统自动授权的时长。只有开关开着（过滤器启用）、而且应用被插线拉起过（用户在系统框里同意过用 OpenHC 打开手机）
-     * 时系统才可能自动授权，否则等也白等。
+     * 时系统通常才可能自动授权。Android 4.x 的枚举和授权广播有额外延迟，保留同样的有界宽限。
      */
-    fun permissionGraceMs(enabled: Boolean, attachAccepted: Boolean): Long =
-        if (enabled && attachAccepted) PERMISSION_GRACE_MS else 0L
+    fun permissionGraceMs(enabled: Boolean, attachAccepted: Boolean, legacyPlatform: Boolean = false): Long =
+        if (legacyPlatform || enabled && attachAccepted) PERMISSION_GRACE_MS else 0L
 }

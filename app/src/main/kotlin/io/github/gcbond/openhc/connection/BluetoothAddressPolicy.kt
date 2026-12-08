@@ -4,19 +4,15 @@ import io.github.gcbond.openhc.core.common.identity.BluetoothAddress
 
 /** 车机蓝牙地址取自哪里。 */
 enum class BluetoothSource {
+    PAIRED,
+    GENERATED,
     /** 车机系统属性。 */
     SYSTEM_PROPERTY,
 
     /** 用户在设置里手填。 */
     MANUAL,
 
-    /** 已经通过认证的有线身份所用的有效地址。 */
-    PAIRED,
-
-    /** 本应用固定使用的有线协议地址，不用于系统蓝牙。 */
-    GENERATED,
-
-    /** 系统和手填均无有效值；有线连接会改用已保存的地址或生成新值。 */
+    /** 都没有：按取不到处理（线上发 `02:00:00:00:00:00`，设备 ID 按退化规则算），有线照样能连。 */
     UNAVAILABLE,
 }
 
@@ -34,6 +30,27 @@ data class BluetoothChoice(val address: String?, val source: BluetoothSource)
  * 之前的配对记录对不上，要重新输入连接码。
  */
 object BluetoothAddressPolicy {
+    fun chooseForWired(
+        paired: String?,
+        manual: String?,
+        generated: String?,
+        detected: () -> String?,
+        createFallback: () -> String,
+    ): BluetoothChoice {
+        normalize(paired)?.let { return BluetoothChoice(it, BluetoothSource.PAIRED) }
+        normalize(manual)?.let { return BluetoothChoice(it, BluetoothSource.MANUAL) }
+        normalize(generated)?.let { return BluetoothChoice(it, BluetoothSource.GENERATED) }
+        normalize(detected())?.let { return BluetoothChoice(it, BluetoothSource.SYSTEM_PROPERTY) }
+        return BluetoothChoice(checkNotNull(normalize(createFallback())), BluetoothSource.GENERATED)
+    }
+
+    internal fun localUnicastAddress(randomBytes: ByteArray): String {
+        require(randomBytes.size == BluetoothAddress.SIZE)
+        val address = randomBytes.copyOf()
+        address[0] = ((address[0].toInt() and 0xfc) or 0x02).toByte()
+        if (BluetoothAddress.format(address) == BluetoothAddress.UNAVAILABLE) address[5] = 1
+        return BluetoothAddress.format(address)
+    }
     /** 最常用的那个属性名，保留给文档和旧代码引用。 */
     const val SYSTEM_PROPERTY_KEY = "persist.sys.bt_addr"
 
@@ -81,28 +98,19 @@ object BluetoothAddressPolicy {
         return BluetoothChoice(null, BluetoothSource.UNAVAILABLE)
     }
 
-    /** 迁移时不沿用旧占位地址；有效的既有身份继续使用。生成后不再跟着系统读取结果改变。 */
-    fun chooseForWired(
-        paired: String?,
-        manual: String?,
-        generated: String?,
-        detected: () -> String?,
-        createFallback: () -> String,
-    ): BluetoothChoice {
-        normalize(paired)?.let { return BluetoothChoice(it, BluetoothSource.PAIRED) }
+    /**
+     * 无线连接用的地址：**手填的优先**，没填才用系统里读到的。
+     *
+     * 为什么手填优先：从系统读地址本来就没有可靠办法（安卓 6 起公开接口一律给占位值），只能碰运气去猜厂商写在哪个
+     * 属性里。猜错了会读到一个**看起来合法但其实是别的设备**的地址，二维码里就带着错地址，手机拿去连车机蓝牙永远
+     * 连不上，车机这边只停在「等扫码」、不报任何错——这比读不到更难查。
+     *
+     * 所以让车主手填的地址压过系统读到的值：车主照着「关于本机」填的那一份一定是真的。系统读到的值只在没填时兜底。
+     */
+    fun chooseForWireless(systemProperty: String?, manual: String?): BluetoothChoice {
         normalize(manual)?.let { return BluetoothChoice(it, BluetoothSource.MANUAL) }
-        normalize(generated)?.let { return BluetoothChoice(it, BluetoothSource.GENERATED) }
-        normalize(detected())?.let { return BluetoothChoice(it, BluetoothSource.SYSTEM_PROPERTY) }
-        return BluetoothChoice(checkNotNull(normalize(createFallback())), BluetoothSource.GENERATED)
-    }
-
-    /** 生成本地管理的单播地址，只用于有线协议的身份字段。 */
-    internal fun localUnicastAddress(randomBytes: ByteArray): String {
-        require(randomBytes.size == BluetoothAddress.SIZE)
-        val address = randomBytes.copyOf()
-        address[0] = ((address[0].toInt() and 0xfc) or 0x02).toByte()
-        if (BluetoothAddress.format(address) == BluetoothAddress.UNAVAILABLE) address[5] = 1
-        return BluetoothAddress.format(address)
+        normalize(systemProperty)?.let { return BluetoothChoice(it, BluetoothSource.SYSTEM_PROPERTY) }
+        return BluetoothChoice(null, BluetoothSource.UNAVAILABLE)
     }
 
     /** 第一个字节的「本地管理」位为 1：这类地址是软件编出来的，不会是蓝牙芯片的出厂地址。 */

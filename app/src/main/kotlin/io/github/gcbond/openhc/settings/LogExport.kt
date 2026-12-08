@@ -8,12 +8,41 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.storage.StorageManager
+import android.widget.Toast
+import androidx.core.content.FileProvider
 import io.github.gcbond.openhc.R
 import java.io.File
 import java.io.IOException
 
 /** 保留应用内诊断原件，按需把副本导出到车主选的存储卷。 */
 object LogExport {
+    fun saveToLegacyDir(context: Context): String = saveToPreferred(context)
+
+    fun share(context: Context): Boolean {
+        val snapshot = DiagnosticLog.snapshot()
+        val text = exportText(snapshot)
+        if (text.isBlank()) {
+            Toast.makeText(context, sourceError(context, snapshot), Toast.LENGTH_LONG).show()
+            return snapshot.problem == null
+        }
+        return try {
+            val dir = File(context.cacheDir, "logs")
+            val copy = writeExportFile(dir, DiagnosticLog.exportName(), text)
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.logfiles", copy)
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(send, context.getString(R.string.log_share))
+            if (context !is Activity) chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(chooser)
+            true
+        } catch (_: Exception) {
+            Toast.makeText(context, R.string.log_share_failed, Toast.LENGTH_LONG).show()
+            false
+        }
+    }
     const val REQ_SAVE = 1004
     private const val LEGACY_DIR = "OpenHC"
     private const val VOLUME_PREFS = "openhc-log-export"
@@ -167,6 +196,12 @@ object LogExport {
         }
     }
 
+    /** Internal storage only. Reading log candidates must not require a writable volume or USB. */
+    internal fun internalLogDirectories(context: Context): List<File> = buildList {
+        add(File(Environment.getExternalStorageDirectory(), LEGACY_DIR))
+        context.getExternalFilesDir(null)?.let { add(File(it, LEGACY_DIR)) }
+    }.map(::canonical).distinct()
+
     /** 用独立探针试写，避免覆盖原有文件或在扫描时留下 OpenHC 目录。 */
     private fun canWrite(dir: File): Boolean {
         if (!dir.isDirectory) return false
@@ -197,12 +232,19 @@ object LogExport {
     private fun saveByPath(context: Context, rootPath: String?, fallbackToInternal: Boolean): String {
         val snapshot = DiagnosticLog.snapshot()
         if (snapshot.content.isBlank()) return sourceError(context, snapshot)
-        val text = exportText(snapshot)
+        return saveTextByPath(context, rootPath, fallbackToInternal, DiagnosticLog.exportName(), exportText(snapshot))
+    }
+
+    internal fun saveVehicleReport(context: Context, text: String): String =
+        saveTextByPath(context, preferredPath(context), fallbackToInternal = true,
+            name = DiagnosticLog.exportName().replace("openhc-diagnostic-", "openhc-vehicle-"), text = text)
+
+    private fun saveTextByPath(context: Context, rootPath: String?, fallbackToInternal: Boolean,
+                               name: String, text: String): String {
         val volumes = writableVolumes(context)
         val current = volumes.firstOrNull {
             if (rootPath == null) it.internal else it.root.path == rootPath
         }
-        val name = DiagnosticLog.exportName()
         var reason = context.getString(R.string.settings_log_volume_missing)
         if (current != null) {
             try {

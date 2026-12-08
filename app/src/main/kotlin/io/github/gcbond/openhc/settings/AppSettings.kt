@@ -10,6 +10,20 @@ import io.github.gcbond.openhc.connection.DisplayPlan
 class AppSettings(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
+    val pairedWiredAddress: String? get() = prefs.getString("paired_wired_address", null)
+    val generatedWiredAddress: String? get() = prefs.getString("generated_wired_address", null)
+
+    fun savePairedWiredAddress(address: String): Boolean =
+        prefs.edit().putString("paired_wired_address", address).commit()
+
+    fun saveGeneratedWiredAddress(address: String): Boolean {
+        val previous = prefs.getString("generated_wired_address", null)
+        val saved = prefs.edit().putString("generated_wired_address", address).commit()
+        // commit 失败仍会更新内存。撤回它，避免下次开始误把未落盘的身份当作稳定身份。
+        if (!saved) prefs.edit().putString("generated_wired_address", previous).commit()
+        return saved
+    }
+
     /** 声明给手机的帧率；0 表示按屏幕刷新率。 */
     var fps: Int
         get() = prefs.getInt(KEY_FPS, 0).coerceAtLeast(0)
@@ -21,31 +35,26 @@ class AppSettings(context: Context) {
             ?: DisplayPlan.DEFAULT_UI_SCALE
         set(value) = prefs.edit { putInt(KEY_UI_SCALE, value) }
 
+    /**
+     * 上次主动回连手机时试出来的蓝牙控制通道号（按手机地址记）；没试过为 null。
+     *
+     * 有的车机蓝牙栈按 SDP 连是坏的，只能按通道号直连；通道号是手机端 App 分配的，试一次就能记住。
+     * 记住之后下次直接连这个通道，不用再从 30 往下试。
+     */
+    fun rememberedControlChannel(phoneAddress: String): Int? =
+        prefs.getInt(channelKey(phoneAddress), 0).takeIf { it in 1..30 }
+
+    fun rememberControlChannel(phoneAddress: String, channel: Int) {
+        if (channel !in 1..30) return
+        prefs.edit { putInt(channelKey(phoneAddress), channel) }
+    }
+
     /** 用户手填的车机蓝牙地址（原样保存，用的时候再校验）；没填为 null。 */
     var manualBluetoothAddress: String?
         get() = prefs.getString(KEY_MANUAL_BT, null)?.takeIf { it.isNotBlank() }
         set(value) = prefs.edit {
             if (value.isNullOrBlank()) remove(KEY_MANUAL_BT) else putString(KEY_MANUAL_BT, value.trim())
         }
-
-    /** 已认证的身份地址；升级前保存的占位值由有线地址选择逻辑淘汰。 */
-    val pairedWiredAddress: String?
-        get() = prefs.getString(KEY_PAIRED_WIRED_ADDRESS, null)
-
-    /** 在协议线程上保存，返回时已写盘，车机断电重启后也沿用。 */
-    fun rememberWiredAddress(address: String): Boolean =
-        pairedWiredAddress == address || prefs.edit().putString(KEY_PAIRED_WIRED_ADDRESS, address).commit()
-
-    val generatedWiredAddress: String?
-        get() = prefs.getString(KEY_GENERATED_WIRED_ADDRESS, null)
-
-    /** 只在首次需要时生成，写盘成功后才向手机声明。 */
-    fun saveGeneratedWiredAddress(address: String): Boolean {
-        if (prefs.edit().putString(KEY_GENERATED_WIRED_ADDRESS, address).commit()) return true
-        // commit 失败也可能已改了本进程内存，不把这个值当成持久化成功。
-        prefs.edit().remove(KEY_GENERATED_WIRED_ADDRESS).commit()
-        return false
-    }
 
     /**
      * 应用被「设备接入」拉起过：用户在系统框里同意过用本应用打开手机（勾了「默认」之后系统会自动授权）。
@@ -73,16 +82,56 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean(KEY_NOTIFICATION_ASKED, false)
         set(value) = prefs.edit { putBoolean(KEY_NOTIFICATION_ASKED, value) }
 
+    /**
+     * 「记录连接日志」：开（默认）时把连接过程写进诊断日志文件；关掉后一行都不记，
+     * 连 logcat 也不打，投屏时省掉全部日志开销（见 [DiagnosticLog]）。改动立即生效。
+     */
+    var diagnosticLogEnabled: Boolean
+        get() = prefs.getBoolean(KEY_DIAGNOSTIC_LOG, true)
+        set(value) = prefs.edit { putBoolean(KEY_DIAGNOSTIC_LOG, value) }
+
+    /**
+     * 上次进程有没有正常走到收尾。
+     *
+     * 为什么要记：车机上进程被系统或别的应用杀掉时（典型场景：插线后喵驾抢到前台，OpenHC 退到后台被清掉），
+     * 应用里什么都来不及记——没有崩溃堆栈、没有会话结束，日志上看起来就像「连接凭空消失」，
+     * 只剩一个反复回到「第 1 次连接」的编号能猜到进程重启过。有了这个标记，下次启动就能直接写出
+     * 「上次是被强杀的」，不用再靠编号去猜。
+     *
+     * 启动时置 true；只有 [android.app.Application.onTerminate]（真机上从不调用）才会清掉。
+     * 所以看到 true 就是被杀。
+     */
+    var processRunning: Boolean
+        get() = prefs.getBoolean(KEY_PROCESS_RUNNING, false)
+        set(value) = prefs.edit { putBoolean(KEY_PROCESS_RUNNING, value) }
+
+    /**
+     * 已经发给手机、但还没收尾的控制端口；0 表示没有待接管的会话。
+     *
+     * 车机上插线后喵驾会抢到前台，本应用退到后台被系统清掉，而这时手机已经切成 USB 网卡、正拿着
+     * carInfo 里的端口来连车机。新进程如果换端口，手机连不上就只能干等。
+     * 发 carInfo 之前记下端口，正常收尾（收到手机连接、或用户停止、或连接彻底结束）时清零。
+     */
+    var pendingControlPort: Int
+        get() = prefs.getInt(KEY_PENDING_PORT, 0)
+        set(value) = prefs.edit {
+            if (value <= 0) remove(KEY_PENDING_PORT) else putInt(KEY_PENDING_PORT, value)
+        }
+
     private companion object {
+        /** 按手机地址分别存，键是「前缀 + 去掉冒号的地址」。 */
+        fun channelKey(address: String) = "control_channel_" + address.replace(":", "").lowercase()
+
         const val FILE = "openhc-settings"
+        const val KEY_PROCESS_RUNNING = "process_running"
+        const val KEY_PENDING_PORT = "pending_control_port"
         const val KEY_FPS = "fps"
         const val KEY_UI_SCALE = "ui_scale_percent"
         const val KEY_MANUAL_BT = "manual_bluetooth_address"
-        const val KEY_PAIRED_WIRED_ADDRESS = "paired_wired_address"
-        const val KEY_GENERATED_WIRED_ADDRESS = "generated_wired_address"
         const val KEY_USB_ATTACH_ACCEPTED = "usb_attach_accepted"
         const val KEY_NOTIFICATION_ASKED = "notification_permission_asked"
         const val KEY_FULL_SCREEN = "full_screen"
         const val KEY_DARK_THEME = "dark_theme"
+        const val KEY_DIAGNOSTIC_LOG = "diagnostic_log_enabled"
     }
 }

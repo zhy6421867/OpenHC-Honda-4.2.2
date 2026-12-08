@@ -1,6 +1,5 @@
 package io.github.gcbond.openhc.core.session
 
-import io.github.gcbond.openhc.core.auth.AuthMode
 import io.github.gcbond.openhc.core.auth.HiCarAuthAction
 import io.github.gcbond.openhc.core.common.MalformedMessageException
 import io.github.gcbond.openhc.core.dmsdp.DmsdpAction
@@ -45,11 +44,16 @@ import io.github.gcbond.openhc.core.nearby.NearbySession
  * 最后输出 [SessionEvent.Ended]。
  *
  * 不是线程安全的：所有方法在同一个线程上串行调用。视频回调也在这个线程上（[onData] 里）同步执行。
+ *
+ * 无线连接的 WiFi 阶段也用本类：[WirelessReceiverSession] 在车机 WiFi 地址上建一个内嵌实例，控制通道是通道 3、
+ * 认证已在蓝牙上做完（见 [ControlLink.wifi]），之后的设备会话和投屏与有线完全相同。
  */
 class ReceiverSession internal constructor(
     private val config: ReceiverConfig,
     private val videoSink: AccessUnitSink,
     private val layers: Layers,
+    private val link: ControlLink = ControlLink.wired(config),
+    private val ids: IdSource = IdSource(),
 ) : SessionLogic {
 
     /**
@@ -116,6 +120,18 @@ class ReceiverSession internal constructor(
     /** 麦克风数据会话的监听；它接受的连接（手机连进来）是 [Endpoint.accept]。 */
     private var micListener: Endpoint? = null
 
+    /** 虚拟 Modem 的通话下行（手机 → 车机）监听与连接。 */
+    private var virmodemSpeaker: Endpoint? = null
+
+    /** 虚拟 Modem 的通话上行（车机 → 手机）监听与连接。 */
+    private var virmodemMic: Endpoint? = null
+
+    /** 虚拟 Modem 通话下行是否已经收到过数据报（UDP 没有「连上」，第一个包就算接通）。 */
+    private var virmodemSpeakerHeard = false
+    private var virmodemMicSent = 0L
+    private var virmodemMicDropNote = 0L
+
+
     private var nearby: NearbyLayer? = null
     private var auth: AuthLayer? = null
     private var dmsdp: DmsdpLayer? = null
@@ -126,15 +142,13 @@ class ReceiverSession internal constructor(
     private var activeLayer = SessionLayer.SESSION
 
     private var authAnswered = false
-    private var activeAuthMode: AuthMode? = null
     private var authSucceeded = false
 
     /** 认证给的 16 字节会话密钥：交给 dmsdp 和 hisight（它们各自复制）后清零。 */
     private var sessionKey: ByteArray? = null
 
-    /** 手机在认证时报告的 HiCar 版本。 */
-    private var phoneVersion: String? = null
-    private var nextEndpointId = 1
+    /** 手机报的 HiCar 版本：有线来自自己的认证，无线来自蓝牙上的认证（[ControlLink.phoneVersion]）。 */
+    private var phoneVersion: String? = link.phoneVersion
 
     /** 等认证监听开好的业务 19 请求。 */
     private val pendingAuthRequests = ArrayList<NearbyOutput.SocketRequest>()
@@ -165,6 +179,15 @@ class ReceiverSession internal constructor(
         }
     }
 
+    init {
+        // 无线的 WiFi 阶段：认证已经在蓝牙上做完，会话密钥直接交进来，业务 20 的请求一到就可以回。
+        link.takeSessionKey()?.let {
+            sessionKey = it
+            authAnswered = true
+            authSucceeded = true
+        }
+    }
+
     override val isEnded: Boolean get() = ended
 
     override val nextTickAtMillis: Long?
@@ -186,10 +209,7 @@ class ReceiverSession internal constructor(
         check(!started) { "start 只能调用一次" }
         started = true
         return session { out ->
-            // 初次监听时 USB 网卡可能还没起来；通配监听只接受连到 USB 本机地址的连接。
-            val filter = config.controlBindHost == ReceiverConfig.WILDCARD && config.controlLocalFilter
-            val requiredLocal = if (filter) config.localIp else null
-            val listener = listen(SessionChannel.CONTROL, config.controlBindHost, config.controlPort, requiredLocal, out)
+            val listener = listen(SessionChannel.CONTROL, link.bindHost, link.port, link.requireLocalHost, out)
             controlListener = listener
             control = listener.accept
         }
@@ -197,7 +217,8 @@ class ReceiverSession internal constructor(
 
     override fun onListening(id: Int, port: Int, nowMillis: Long): List<SessionOutput> = session { out ->
         val ep = endpoints[id] ?: return@session
-        val bound = ep.kind == Kind.LISTENER || (ep.kind == Kind.UDP && ep === audioListener)
+        val bound = ep.kind == Kind.LISTENER ||
+            (ep.kind == Kind.UDP && (ep === audioListener || ep === virmodemSpeaker || ep === virmodemMic))
         if (!bound || ep.state != State.OPENING) return@session
         ep.state = State.OPEN
         ep.port = port
@@ -213,6 +234,14 @@ class ReceiverSession internal constructor(
             micListener -> {
                 val layer = dmsdp ?: return@session
                 handleDmsdp(call(SessionLayer.DMSDP) { layer.micListenerReady(port) }, out)
+            }
+            virmodemSpeaker -> {
+                val layer = dmsdp ?: return@session
+                handleDmsdp(call(SessionLayer.DMSDP) { layer.virtualModemSpeakersReady(port) }, out)
+            }
+            virmodemMic -> {
+                val layer = dmsdp ?: return@session
+                handleDmsdp(call(SessionLayer.DMSDP) { layer.virtualModemMicReady(port) }, out)
             }
         }
     }
@@ -247,6 +276,14 @@ class ReceiverSession internal constructor(
             micListener?.accept -> {
                 val layer = checkNotNull(dmsdp)
                 handleDmsdp(call(SessionLayer.DMSDP) { layer.onConnected(DmsdpChannel.MIC, nowMillis) }, out)
+            }
+            virmodemSpeaker?.accept -> {
+                val layer = checkNotNull(dmsdp)
+                handleDmsdp(call(SessionLayer.DMSDP) { layer.onConnected(DmsdpChannel.VIRMODEM_SPEAKER, nowMillis) }, out)
+            }
+            virmodemMic?.accept -> {
+                val layer = checkNotNull(dmsdp)
+                handleDmsdp(call(SessionLayer.DMSDP) { layer.onConnected(DmsdpChannel.VIRMODEM_MIC, nowMillis) }, out)
             }
         }
     }
@@ -288,6 +325,8 @@ class ReceiverSession internal constructor(
                 dmsdpControl -> feedDmsdp(DmsdpChannel.CONTROL, data, offset, length, nowMillis, out)
                 audioListener?.accept -> feedDmsdp(DmsdpChannel.AUDIO, data, offset, length, nowMillis, out)
                 micListener?.accept -> feedDmsdp(DmsdpChannel.MIC, data, offset, length, nowMillis, out)
+                virmodemSpeaker?.accept -> feedDmsdp(DmsdpChannel.VIRMODEM_SPEAKER, data, offset, length, nowMillis, out)
+                virmodemMic?.accept -> feedDmsdp(DmsdpChannel.VIRMODEM_MIC, data, offset, length, nowMillis, out)
                 hisightControl -> {
                     val hs = checkNotNull(hisight)
                     val wallClock = config.wallClock()
@@ -320,6 +359,22 @@ class ReceiverSession internal constructor(
                     }
                     handleDmsdp(call(SessionLayer.DMSDP) { layer.feed(DmsdpChannel.AUDIO, data, offset, length, nowMillis) }, out)
                 }
+                // 虚拟 Modem 的通话下行同样走 UDP：第一个数据报到达即算通话音频接通。
+                ep === virmodemSpeaker && ep.kind == Kind.UDP -> {
+                    if (!virmodemSpeakerHeard) {
+                        virmodemSpeakerHeard = true
+                        handleDmsdp(call(SessionLayer.DMSDP) {
+                            layer.onConnected(DmsdpChannel.VIRMODEM_SPEAKER, nowMillis)
+                        }, out)
+                    }
+                    handleDmsdp(call(SessionLayer.DMSDP) {
+                        layer.feed(DmsdpChannel.VIRMODEM_SPEAKER, data, offset, length, nowMillis)
+                    }, out)
+                }
+                ep === virmodemMic && ep.kind == Kind.UDP ->
+                    handleDmsdp(call(SessionLayer.DMSDP) {
+                        layer.feed(DmsdpChannel.VIRMODEM_MIC, data, offset, length, nowMillis)
+                    }, out)
             }
         }
 
@@ -358,6 +413,11 @@ class ReceiverSession internal constructor(
             // 麦克风连接被手机关掉同样只影响麦克风。
             micListener?.accept ->
                 handleDmsdp(call(SessionLayer.DMSDP) { checkNotNull(dmsdp).onClosed(DmsdpChannel.MIC, nowMillis) }, out)
+            // 虚拟 Modem 的两条通话连接被关掉只影响通话音频。
+            virmodemSpeaker?.accept ->
+                handleDmsdp(call(SessionLayer.DMSDP) { checkNotNull(dmsdp).onClosed(DmsdpChannel.VIRMODEM_SPEAKER, nowMillis) }, out)
+            virmodemMic?.accept ->
+                handleDmsdp(call(SessionLayer.DMSDP) { checkNotNull(dmsdp).onClosed(DmsdpChannel.VIRMODEM_MIC, nowMillis) }, out)
         }
     }
 
@@ -366,6 +426,10 @@ class ReceiverSession internal constructor(
         if (ep.state == State.CLOSED) return@session
         if (isAudio(ep)) {
             onAudioIoError(ep, message, nowMillis, out)
+            return@session
+        }
+        if (isVirtualModem(ep)) {
+            onVirtualModemIoError(ep, message, nowMillis, out)
             return@session
         }
         if (isMic(ep)) {
@@ -409,8 +473,12 @@ class ReceiverSession internal constructor(
     fun sendMicAudio(data: ByteArray, offset: Int, length: Int, nowMillis: Long): List<SessionOutput> {
         if (ended) return emptyList()
         val layer = dmsdp ?: return emptyList()
-        val conn = micListener?.accept ?: return emptyList()
-        if (conn.state != State.OPEN) return emptyList()
+        // 通话中声音走虚拟 Modem 的 UDP（那条通道的端口是 bind 出来的，没有 TCP 连接可等），
+        // 这时不能再要求媒体麦克风的连接存在，否则声音会在这里被全部丢掉。
+        if (!(layer.virtualModemUplinkActive)) {
+            val conn = micListener?.accept ?: return emptyList()
+            if (conn.state != State.OPEN) return emptyList()
+        }
         val out = Out()
         try {
             handleDmsdp(layer.sendMicAudio(data, offset, length, nowMillis), out)
@@ -458,6 +526,8 @@ class ReceiverSession internal constructor(
      */
     private fun onSocketRequest(request: NearbyOutput.SocketRequest, out: Out) {
         when {
+            request.businessId == NearbySession.BUSINESS_AUTH && link.preAuthenticated ->
+                reject(request, "认证已在蓝牙上做完", out)
             request.businessId == NearbySession.BUSINESS_AUTH -> {
                 val listener = authListener
                 when {
@@ -484,7 +554,7 @@ class ReceiverSession internal constructor(
     }
 
     private fun isDmsdpRequest(request: NearbyOutput.SocketRequest) =
-        request.businessId == NearbySession.BUSINESS_DMSDP && request.channel == NearbySession.CHANNEL_USB &&
+        request.businessId == NearbySession.BUSINESS_DMSDP && request.channel == link.channel &&
             request.tag == NearbySession.TAG_DMSDP
 
     private fun acceptDmsdp(request: NearbyOutput.SocketRequest, out: Out) {
@@ -542,7 +612,6 @@ class ReceiverSession internal constructor(
                 is HiCarAuthAction.Send -> write(authConn, a.bytes, out)
                 is HiCarAuthAction.HandshakeAnswered -> {
                     authAnswered = true
-                    activeAuthMode = a.mode
                     out.add(SessionEvent.AuthStarted(a.mode))
                     a.pinCode?.let { out.add(SessionEvent.ShowPinCode(it)) }
                 }
@@ -558,7 +627,7 @@ class ReceiverSession internal constructor(
                         for (request in waiting) acceptDmsdp(request, out)
                     }
                 }
-                is HiCarAuthAction.Failed -> finish(EndReason.AuthFailed(a.failure, activeAuthMode), out)
+                is HiCarAuthAction.Failed -> finish(EndReason.AuthFailed(a.failure), out)
                 is HiCarAuthAction.Note -> diag(SessionLayer.AUTH, a.text, out)
             }
         }
@@ -592,6 +661,11 @@ class ReceiverSession internal constructor(
                 DmsdpAction.CloseAudioTransport -> closeAudio(out)
                 DmsdpAction.OpenMicListener -> openMicListener(out)
                 DmsdpAction.CloseMicTransport -> closeMic(out)
+                DmsdpAction.OpenVirtualModemSpeakers -> openVirtualModemSpeakers(out)
+                DmsdpAction.CloseVirtualModemSpeakers -> closeVirtualModemSpeakers(out)
+                DmsdpAction.OpenVirtualModemMic -> openVirtualModemMic(out)
+                DmsdpAction.CloseVirtualModemMic -> closeVirtualModemMic(out)
+                is DmsdpAction.SendVirtualModemMic -> sendVirtualModemMicDatagram(o.host, o.port, o.bytes, out)
                 is DmsdpEvent.EncryptionEnabled -> out.add(SessionEvent.DeviceSessionReady(o.keepAliveMode))
                 is DmsdpEvent.KeepAliveTimeout -> finish(EndReason.KeepAliveTimeout(o.mode), out)
                 is DmsdpEvent.DisplayPortAnnounced -> beginHiSight(o.port, out)
@@ -624,6 +698,8 @@ class ReceiverSession internal constructor(
         DmsdpChannel.FILE_CONTROL, DmsdpChannel.FILE_DATA -> null
         DmsdpChannel.AUDIO -> audioListener?.accept
         DmsdpChannel.MIC -> micListener?.accept
+        DmsdpChannel.VIRMODEM_SPEAKER -> virmodemSpeaker?.accept
+        DmsdpChannel.VIRMODEM_MIC -> virmodemMic?.accept
     }
 
     // ---------------- 音频数据会话 ----------------
@@ -719,6 +795,84 @@ class ReceiverSession internal constructor(
     }
 
     private fun isMic(ep: Endpoint): Boolean = ep === micListener || ep === micListener?.accept
+
+    // ---------------- 虚拟 Modem 通话音频 ----------------
+
+    /**
+     * 手机触发虚拟 Modem 的通话下行：在车机 IP 上开一个 UDP 端口，SETUP 里用 `client_port` 告诉手机连它。
+     * 与媒体音频一致：SETUP 里 `Fillp: 0`、不带 `TCP` 时手机走 UDP（实测带 `TCP: 1` 手机建不起来）。
+     */
+    private fun openVirtualModemSpeakers(out: Out) {
+        closeVirtualModemSpeakers(out)
+        virmodemSpeakerHeard = false
+        virmodemSpeaker = bindUdp(SessionChannel.VIRMODEM_SPEAKER, config.localIp, virtualModemPort(out, 0), out)
+    }
+
+    /**
+     * 通话上行的一个数据报：经虚拟 Modem 麦克风的 UDP socket 发到手机的收端端口。
+     * 那个 socket 是 bind 出来的（没 connect），所以按目标地址逐个发。
+     */
+    private fun sendVirtualModemMicDatagram(host: String, port: Int, bytes: ByteArray, out: Out) {
+        val ep = virmodemMic ?: run {
+            if (virmodemMicDropNote++ % 100L == 1L) diag(SessionLayer.DMSDP, "通话上行没有麦克风 UDP 端点，丢包（累计 ${virmodemMicDropNote}）", out)
+            return
+        }
+        if (ep.state != State.OPEN) {
+            if (virmodemMicDropNote++ % 100L == 1L) diag(SessionLayer.DMSDP, "通话上行 UDP 端点未就绪（${ep.state}，端口 ${ep.port}），丢包（累计 ${virmodemMicDropNote}）", out)
+            return
+        }
+        virmodemMicSent++
+        if (virmodemMicSent == 1L) diag(SessionLayer.DMSDP, "通话上行首包：$host:$port，${bytes.size} 字节，本机端口 ${ep.port}", out)
+        else if (virmodemMicSent % 200 == 0L) diag(SessionLayer.DMSDP, "通话上行已发 $virmodemMicSent 包（$host:$port）", out)
+        out.add(SessionAction.SendDatagramTo(ep.id, host, port, bytes))
+    }
+
+    /** 手机触发虚拟 Modem 的通话上行：同样开一个 UDP 端口，车机往手机送声音。 */
+    private fun openVirtualModemMic(out: Out) {
+        closeVirtualModemMic(out)
+        virmodemMic = bindUdp(SessionChannel.VIRMODEM_MIC, config.localIp, virtualModemPort(out, 2), out)
+    }
+
+    /** 虚拟 Modem 用的 UDP 端口：与媒体音频错开（媒体音频用 AUDIO_PORT_MIN 起的偶端口），[offset] 是 0 或 2。 */
+    private fun virtualModemPort(out: Out, offset: Int): Int =
+        VIRMODEM_PORT_MIN + 2 * config.random.nextInt((VIRMODEM_PORT_MAX - VIRMODEM_PORT_MIN) / 2) + offset
+
+    private fun closeVirtualModemSpeakers(out: Out) {
+        close(virmodemSpeaker?.accept, out)
+        close(virmodemSpeaker, out)
+        virmodemSpeaker = null
+    }
+
+    private fun closeVirtualModemMic(out: Out) {
+        close(virmodemMic?.accept, out)
+        close(virmodemMic, out)
+        virmodemMic = null
+    }
+
+    private fun isVirtualModem(ep: Endpoint): Boolean =
+        ep === virmodemSpeaker || ep === virmodemSpeaker?.accept || ep === virmodemMic || ep === virmodemMic?.accept
+
+    /** 虚拟 Modem 的监听或连接出错：只关这一条、告诉 dmsdp，不结束会话。 */
+    private fun onVirtualModemIoError(ep: Endpoint, message: String, nowMillis: Long, out: Out) {
+        val layer = dmsdp ?: return
+        val isSpeaker = ep === virmodemSpeaker || ep === virmodemSpeaker?.accept
+        val listener = if (isSpeaker) virmodemSpeaker else virmodemMic
+        val channel = if (isSpeaker) DmsdpChannel.VIRMODEM_SPEAKER else DmsdpChannel.VIRMODEM_MIC
+        if (ep === listener && ep.state == State.OPENING) {
+            if (isSpeaker) {
+                closeVirtualModemSpeakers(out)
+                handleDmsdp(call(SessionLayer.DMSDP) { layer.virtualModemSpeakersFailed(message) }, out)
+            } else {
+                closeVirtualModemMic(out)
+                handleDmsdp(call(SessionLayer.DMSDP) { layer.virtualModemMicFailed(message) }, out)
+            }
+            return
+        }
+        val wasOpenConnection = ep === listener?.accept && ep.state == State.OPEN
+        close(ep, out)
+        diag(SessionLayer.SESSION, "${ep.channel.label}出错（$message），只影响通话音频", out)
+        if (wasOpenConnection) handleDmsdp(call(SessionLayer.DMSDP) { layer.onClosed(channel, nowMillis) }, out)
+    }
 
     // ---------------- hisight ----------------
 
@@ -891,7 +1045,7 @@ class ReceiverSession internal constructor(
     }
 
     private fun newEndpoint(channel: SessionChannel, kind: Kind): Endpoint {
-        val ep = Endpoint(nextEndpointId++, channel, kind)
+        val ep = Endpoint(ids.next(), channel, kind)
         endpoints[ep.id] = ep
         return ep
     }
@@ -947,6 +1101,10 @@ class ReceiverSession internal constructor(
         const val SERVICE_TYPE_DISPLAY = 8L
         /** 音频端口从这个范围里挑偶数（本机的选择：RTP 习惯用偶数口，不是协议规定）。 */
         const val AUDIO_PORT_MIN = 20_000
+
+        /** 虚拟 Modem 的 UDP 端口范围：与媒体音频的 20000 起错开，避免抢同一个口。 */
+        const val VIRMODEM_PORT_MIN = 30_000
+        const val VIRMODEM_PORT_MAX = 39_998
         const val AUDIO_PORT_MAX = 59_998
         const val AUDIO_PORT_ATTEMPTS = 8
 

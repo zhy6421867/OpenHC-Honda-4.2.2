@@ -4,7 +4,7 @@ import io.github.gcbond.openhc.core.common.ByteWriter
 import io.github.gcbond.openhc.core.common.MalformedMessageException
 
 /**
- * USB 网卡的第一条 TCP 上的一个控制帧：
+ * 控制通道上的一帧（有线时是第一条 TCP，蓝牙时是 RFCOMM，两者格式相同）：
  *
  * ```
  * 7F | EA(外层类型) | 标志段 | EA(载荷长度) | 载荷 | CRC16 低字节 | CRC16 高字节

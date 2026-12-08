@@ -19,4 +19,11 @@ class UsbAutoConnectPolicyTest {
         // 系统的自动授权比设备接入广播晚几十到一百多毫秒；等太久的话，没勾「默认使用」时用户要白等。
         assertEquals(800L, UsbAutoConnectPolicy.PERMISSION_GRACE_MS)
     }
+
+    @Test
+    fun legacyUsesBoundedGraceEvenWithoutUsbDefault() {
+        assertEquals(800L, UsbAutoConnectPolicy.permissionGraceMs(false, false, legacyPlatform = true))
+        assertEquals(800L, UsbAutoConnectPolicy.permissionGraceMs(true, false, legacyPlatform = true))
+        assertEquals(0L, UsbAutoConnectPolicy.permissionGraceMs(false, false))
+    }
 }

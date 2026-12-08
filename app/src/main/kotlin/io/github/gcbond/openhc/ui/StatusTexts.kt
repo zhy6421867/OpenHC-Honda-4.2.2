@@ -8,11 +8,11 @@ import io.github.gcbond.openhc.connection.Notice
 import io.github.gcbond.openhc.connection.Phase
 import io.github.gcbond.openhc.connection.Step
 import io.github.gcbond.openhc.core.auth.AuthFailure
-import io.github.gcbond.openhc.core.auth.AuthMode
-import io.github.gcbond.openhc.core.auth.HcError
 import io.github.gcbond.openhc.core.hisight.HiSightEndReason
 import io.github.gcbond.openhc.core.session.EndReason
 import io.github.gcbond.openhc.platform.usb.WiredEndReason
+import io.github.gcbond.openhc.settings.WiredNetworkMode
+import io.github.gcbond.openhc.settings.WiredNetworkPreferences
 
 // 连接状态 → 界面文字。
 //
@@ -86,7 +86,14 @@ private fun stepHint(step: Step): Int = when (step) {
 internal fun noticeText(context: Context, notice: Notice): String = when (notice) {
     Notice.IdentityMissing -> context.getString(R.string.notice_identity_missing)
     is Notice.IdentityInvalid -> context.getString(R.string.notice_identity_invalid, notice.reason)
-    Notice.VpnConsentRequired -> context.getString(R.string.notice_vpn_required)
+    // 「总是 TUN」档下 VPN 授权是必须的，不能再提示「可选 / 也可以改用协议栈」。
+    Notice.VpnConsentRequired -> context.getString(
+        if (WiredNetworkPreferences(context).mode == WiredNetworkMode.TUN) {
+            R.string.notice_vpn_required_tun_mode
+        } else {
+            R.string.notice_vpn_required
+        },
+    )
     is Notice.VpnUnavailable -> context.getString(R.string.notice_vpn_unavailable, notice.reason)
     is Notice.TrustStoreCorrupt -> context.getString(R.string.notice_trust_corrupt, notice.reason)
     is Notice.TrustStoreUnavailable -> context.getString(R.string.notice_trust_unavailable, notice.reason)
@@ -128,17 +135,10 @@ private fun wiredEndText(reason: WiredEndReason): Int = when (reason) {
 private fun sessionEndText(context: Context, reason: EndReason): String = when (reason) {
     EndReason.LocalStop -> context.getString(R.string.end_user_stop)
     EndReason.ControlHandshakeTimeout -> context.getString(R.string.end_session_handshake_timeout)
-    is EndReason.AuthFailed -> when (val failure = reason.failure) {
+    is EndReason.AuthFailed -> when (reason.failure) {
         is AuthFailure.ConnectionClosed -> context.getString(R.string.end_session_auth_closed)
         AuthFailure.NotTrusted -> context.getString(R.string.end_session_not_trusted)
-        is AuthFailure.Peer -> if (reason.mode == AuthMode.TRUSTED_RECONNECT &&
-            failure.errorCode == HcError.VERIFY_PROOF_FAILED.code
-        ) {
-            context.getString(R.string.end_session_reconnect_proof_failed)
-        } else {
-            context.getString(R.string.end_session_auth_failed, failure.toString())
-        }
-        else -> context.getString(R.string.end_session_auth_failed, failure.toString())
+        else -> context.getString(R.string.end_session_auth_failed, reason.failure.toString())
     }
     is EndReason.KeepAliveTimeout -> context.getString(R.string.end_session_keepalive)
     is EndReason.ProjectionEnded -> when (reason.reason) {
