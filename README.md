@@ -1,8 +1,8 @@
-# OpenHC-Civic
+# OpenHC-Honda-4.2.2
 
-**本田 Android 4.2.x 车机的无线 + 有线 HiCar。** 以十代思域原车机（Android 4.2.2 / API 17）为主要适配目标。USB 数据线走有线连接，车机热点等方式走无线连接。
+**本田 Android 4.2.2 车机的无线 + 有线 HiCar。** 以本田车机（Android 4.2.2 / API 17）为主要适配目标。USB 数据线走有线连接，车机热点等方式走无线连接。
 
-[下载 v213 安装预览](https://github.com/zhy6421867/OpenHC-Civic/releases/tag/v213-install-preview) · [历史版本](https://github.com/zhy6421867/OpenHC-Civic/releases) · [兼容性记录](docs/COMPATIBILITY.md) · [反馈问题](https://github.com/zhy6421867/OpenHC-Civic/issues/new/choose)
+[下载 v213 安装预览](https://github.com/zhy6421867/OpenHC-Honda-4.2.2/releases/tag/v213-install-preview) · [历史版本](https://github.com/zhy6421867/OpenHC-Honda-4.2.2/releases) · [兼容性记录](docs/COMPATIBILITY.md) · [反馈问题](https://github.com/zhy6421867/OpenHC-Honda-4.2.2/issues/new/choose)
 
 v213 公开预览使用独立包名，安装后可检查启动、界面和设置。无线及有线功能都需要合法取得的 HiCar 连接身份，本次公开预览未包含连接身份，无法连接手机。十代思域实车记录见兼容性表，通话、方向盘按键和长时间无线连接仍需逐项验证。
 
