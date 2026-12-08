@@ -21,7 +21,9 @@ v213 公开预览使用独立包名，安装后可检查启动、界面和设置
 
 项目由车主发起并维护，主要适配工作借助 AI 完成。直接上游是 [LinkeZhang/OpenHC 的 Android 4.x 分支](https://github.com/LinkeZhang/OpenHC/tree/android4-support)，原始项目为 [GGBondLab/OpenHC](https://github.com/GGBondLab/OpenHC)。详见 [致谢及来源](ACKNOWLEDGEMENTS.md) 和 [第三方声明](docs/THIRD_PARTY_NOTICES.md)。
 
-代码沿用 [GPL-3.0-only](LICENSE)。HiCar 是华为技术有限公司的商标。本项目与华为及本田无隶属关系。\r\n\r\n## 自愿赞赏
+代码沿用 [GPL-3.0-only](LICENSE)。HiCar 是华为技术有限公司的商标。本项目与华为及本田无隶属关系。
+
+## 自愿赞赏
 
 如果愿意支持项目维护，请维护者喝咖啡，可以用微信扫描下方的赞赏码，也可以访问 [CNB 维护者主页](https://cnb.cool/u/cnb.dcYMeVyugLA)。赞赏完全自愿，下载和问题反馈均免费；赞赏不代表购买软件、技术支持或车型适配服务。
 
